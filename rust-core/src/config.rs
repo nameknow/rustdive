@@ -1,0 +1,128 @@
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_MAX_STEPS: usize = 20;
+pub const MIN_MAX_STEPS: usize = 1;
+pub const MAX_MAX_STEPS: usize = 50;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    Gemini,
+    DeepSeek,
+}
+
+impl ProviderKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ProviderKind::Gemini => "gemini",
+            ProviderKind::DeepSeek => "deepseek",
+        }
+    }
+}
+
+fn default_max_steps() -> usize {
+    DEFAULT_MAX_STEPS
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderConfig {
+    pub provider: ProviderKind,
+    pub api_key: String,
+    pub model_id: String,
+    #[serde(default = "default_max_steps")]
+    pub max_steps: usize,
+    #[serde(default)]
+    pub base_url: Option<String>,
+}
+
+impl ProviderConfig {
+    pub fn new(provider: ProviderKind, api_key: impl Into<String>, model_id: impl Into<String>) -> Self {
+        Self {
+            provider,
+            api_key: api_key.into(),
+            model_id: model_id.into(),
+            max_steps: DEFAULT_MAX_STEPS,
+            base_url: None,
+        }
+    }
+
+    pub fn normalized_max_steps(&self) -> usize {
+        self.max_steps.clamp(MIN_MAX_STEPS, MAX_MAX_STEPS)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.api_key.trim().is_empty() {
+            return Err(format!(
+                "API anahtarı boş. Lütfen ayarlardan {} API anahtarınızı girin.",
+                self.provider.as_str()
+            ));
+        }
+        if self.model_id.trim().is_empty() {
+            return Err(format!(
+                "Model ID boş. Lütfen ayarlardan {} için bir Model ID girin.",
+                self.provider.as_str()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns whether the configured model accepts vision (image) inputs.
+    /// Gemini models generally support vision except embedding/aqa models.
+    /// DeepSeek text models (e.g. deepseek-chat, deepseek-reasoner) do not;
+    /// only explicit VL/vision models are treated as vision-capable.
+    pub fn supports_vision(&self) -> bool {
+        let model = self.model_id.trim().to_ascii_lowercase();
+        match self.provider {
+            ProviderKind::Gemini => {
+                !model.contains("embedding") && !model.contains("aqa")
+            }
+            ProviderKind::DeepSeek => {
+                model.contains("vl") || model.contains("vision")
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_rejects_empty_api_key_or_model() {
+        let cfg = ProviderConfig::new(ProviderKind::Gemini, "   ", "gemini-2.5-flash-lite");
+        assert!(cfg.validate().is_err());
+
+        let cfg2 = ProviderConfig::new(ProviderKind::DeepSeek, "sk-test", "");
+        assert!(cfg2.validate().is_err());
+
+        let ok = ProviderConfig::new(ProviderKind::DeepSeek, "sk-test", "deepseek-chat");
+        assert!(ok.validate().is_ok());
+    }
+
+    #[test]
+    fn vision_support_detection() {
+        assert!(ProviderConfig::new(ProviderKind::Gemini, "k", "gemini-2.5-flash-lite").supports_vision());
+        assert!(ProviderConfig::new(ProviderKind::Gemini, "k", "gemini-3.5-flash-lite").supports_vision());
+        assert!(!ProviderConfig::new(ProviderKind::Gemini, "k", "text-embedding-004").supports_vision());
+        assert!(!ProviderConfig::new(ProviderKind::Gemini, "k", "aqa").supports_vision());
+
+        assert!(!ProviderConfig::new(ProviderKind::DeepSeek, "k", "deepseek-chat").supports_vision());
+        assert!(!ProviderConfig::new(ProviderKind::DeepSeek, "k", "deepseek-reasoner").supports_vision());
+        assert!(ProviderConfig::new(ProviderKind::DeepSeek, "k", "deepseek-vl2").supports_vision());
+        assert!(ProviderConfig::new(ProviderKind::DeepSeek, "k", "deepseek-vision").supports_vision());
+    }
+
+    #[test]
+    fn max_steps_clamping_and_serde() {
+        let json = r#"{"provider":"deepseek","api_key":"sk-1","model_id":"deepseek-chat"}"#;
+        let cfg: ProviderConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.provider, ProviderKind::DeepSeek);
+        assert_eq!(cfg.normalized_max_steps(), DEFAULT_MAX_STEPS);
+
+        let low = ProviderConfig { max_steps: 0, ..cfg.clone() };
+        assert_eq!(low.normalized_max_steps(), MIN_MAX_STEPS);
+
+        let high = ProviderConfig { max_steps: 999, ..cfg };
+        assert_eq!(high.normalized_max_steps(), MAX_MAX_STEPS);
+    }
+}

@@ -1,0 +1,18 @@
+# Rust build outputs
+rust-core/target/
+target/
+
+# Android / Gradle build outputs
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+android-app/local.properties
+android-app/app/src/main/jniLibs/
+
+# IDE / OS
+*.iml
+.idea/
+.DS_Store
+*.log
+*.hprof
+.kotlin/
