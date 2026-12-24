@@ -36,9 +36,12 @@ class SpeechHelper(
 
     fun destroy() {
         mainHandler.post {
+            val wasListening = listening
             listening = false
             try {
-                recognizer?.cancel()
+                if (wasListening) {
+                    recognizer?.cancel()
+                }
                 recognizer?.destroy()
             } catch (_: Exception) {
             }
@@ -79,6 +82,7 @@ class SpeechHelper(
     }
 
     private fun stopInternal() {
+        if (!listening) return
         listening = false
         try {
             recognizer?.stopListening()
@@ -103,8 +107,12 @@ class SpeechHelper(
         }
 
         override fun onError(error: Int) {
+            val wasListening = listening
             listening = false
             onListeningChanged(false)
+            if (shouldSuppressError(wasListening, error)) {
+                return
+            }
             val msg = when (error) {
                 SpeechRecognizer.ERROR_AUDIO -> "Ses kaydı hatası."
                 SpeechRecognizer.ERROR_CLIENT -> "Ses istemcisi hatası."
@@ -147,5 +155,19 @@ class SpeechHelper(
         }
 
         override fun onEvent(eventType: Int, params: Bundle?) {}
+    }
+
+    companion object {
+        /**
+         * Suppresses phantom ERROR_CLIENT / ERROR_NO_MATCH callbacks delivered while
+         * recognition is already inactive (`wasListening == false`).
+         */
+        fun shouldSuppressError(wasListening: Boolean, errorCode: Int): Boolean {
+            if (!wasListening) {
+                return errorCode == SpeechRecognizer.ERROR_CLIENT ||
+                    errorCode == SpeechRecognizer.ERROR_NO_MATCH
+            }
+            return false
+        }
     }
 }

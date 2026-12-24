@@ -46,13 +46,14 @@ import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -75,6 +76,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationCompat
@@ -380,7 +382,9 @@ class OverlayService : Service() {
             return
         }
 
-        speechHelper.stop()
+        if (uiState.value.isListening) {
+            speechHelper.stop()
+        }
         // Immediately restore FLAG_NOT_FOCUSABLE so taps/pastes hit underlying apps.
         setFocusable(false)
 
@@ -522,7 +526,9 @@ class OverlayService : Service() {
         }
         agentJob?.cancel()
         agentJob = null
-        speechHelper.stop()
+        if (uiState.value.isListening) {
+            speechHelper.stop()
+        }
         setFocusable(false)
         uiState.update {
             it.copy(
@@ -597,327 +603,351 @@ private fun FloatingGlassBar(
         label = "micBg"
     )
 
-    Column(
-        modifier = Modifier
-            .widthIn(min = 290.dp, max = 356.dp)
-            .padding(horizontal = 8.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        // Optional 1-line summary / error banner
-        state.bannerText?.let { banner ->
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = Color(0xE610161E),
-                border = BorderStroke(
-                    1.dp,
-                    if (state.bannerIsError) Color(0xAAEF4444) else Color(0xAA4ADE80)
-                ),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
+    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+        Column(
+            modifier = Modifier
+                .widthIn(min = 310.dp, max = 380.dp)
+                .padding(horizontal = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            // Optional 1-line summary / error banner
+            state.bannerText?.let { banner ->
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xE610161E),
+                    border = BorderStroke(
+                        1.dp,
+                        if (state.bannerIsError) Color(0xAAEF4444) else Color(0xAA4ADE80)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = banner,
-                        color = if (state.bannerIsError) Color(0xFFFCA5A5) else Color(0xFF86EFAC),
-                        fontSize = 12.sp,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    IconButton(onClick = onDismissBanner, modifier = Modifier.size(28.dp)) {
-                        Icon(
-                            imageVector = Icons.Filled.Close,
-                            contentDescription = "Kapat",
-                            tint = Color(0xFF94A3B8),
-                            modifier = Modifier.size(16.dp)
+                    Row(
+                        modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = banner,
+                            color = if (state.bannerIsError) Color(0xFFFCA5A5) else Color(0xFF86EFAC),
+                            fontSize = 12.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
                         )
+                        Surface(
+                            onClick = onDismissBanner,
+                            shape = CircleShape,
+                            color = Color.Transparent,
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = "Kapat",
+                                    tint = Color(0xFF94A3B8),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }
-        }
 
-        // Main translucent glass pill
-        Surface(
-            shape = RoundedCornerShape(22.dp),
-            color = Color(0xD90E141C),
-            border = BorderStroke(1.dp, Color(0x5594A3B8)),
-            shadowElevation = 10.dp,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            if (state.askQuestion != null) {
-                // Inline ask_user confirmation / reply panel
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = state.askQuestion,
-                        color = Color(0xFFF8FAFC),
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = {
-                                askInput = ""
-                                onAskReply("Evet")
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF22C55E)),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Evet", fontSize = 12.sp)
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                askInput = ""
-                                onAskReply("Hayır")
-                            },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Hayır", fontSize = 12.sp, color = Color(0xFFFCA5A5))
-                        }
-                        Button(
-                            onClick = onEmergencyStop,
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))
-                        ) {
-                            Text("Durdur", fontSize = 12.sp)
-                        }
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(Color(0xFF1A2330), RoundedCornerShape(12.dp))
-                            .pointerInput(Unit) {
-                                awaitPointerEventScope {
-                                    while (true) {
-                                        val event = awaitPointerEvent(PointerEventPass.Initial)
-                                        if (event.changes.any { it.changedToDown() }) {
-                                            onRequestInputFocus {
-                                                try {
-                                                    askFocusRequester.requestFocus()
-                                                    keyboardController?.show()
-                                                } catch (_: Exception) {
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            .padding(horizontal = 10.dp, vertical = 6.dp)
-                    ) {
-                        BasicTextField(
-                            value = askInput,
-                            onValueChange = { askInput = it },
-                            singleLine = true,
-                            textStyle = TextStyle(color = Color.White, fontSize = 13.sp),
-                            cursorBrush = SolidColor(Color(0xFFF97316)),
-                            modifier = Modifier
-                                .weight(1f)
-                                .focusRequester(askFocusRequester)
-                                .onFocusChanged { onFocusChanged(it.isFocused) },
-                            decorationBox = { inner ->
-                                if (askInput.isEmpty()) {
-                                    Text("Özel yanıt yazın...", color = Color(0xFF64748B), fontSize = 13.sp)
-                                }
-                                inner()
-                            }
-                        )
-                        IconButton(
-                            onClick = {
-                                val r = askInput.trim()
-                                askInput = ""
-                                onAskReply(r)
-                            },
-                            modifier = Modifier.size(30.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.Send,
-                                contentDescription = "Yanıtla",
-                                tint = Color(0xFFF97316),
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                }
-            } else if (state.isRunningAgent) {
-                // Live status + emergency red Stop button
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.DragIndicator,
-                        contentDescription = "Taşı",
-                        tint = Color(0xFF64748B),
-                        modifier = Modifier
-                            .size(20.dp)
-                            .pointerInput(Unit) {
-                                detectDragGestures { change, dragAmount ->
-                                    change.consume()
-                                    onDrag(dragAmount.x, dragAmount.y)
-                                }
-                            }
-                    )
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .background(Color(0xFFF97316), CircleShape)
-                    )
-                    Text(
-                        text = if (state.step > 0) "Adım ${state.step} · ${state.statusText}" else state.statusText,
-                        color = Color(0xFFF1F5F9),
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Button(
-                        onClick = onEmergencyStop,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444)),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.height(34.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Stop,
-                            contentDescription = "Durdur",
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Durdur", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-            } else {
-                // Idle input bar with drag handle, text input, TR/EN toggle, mic, send, close
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 6.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.DragIndicator,
-                        contentDescription = "Taşı",
-                        tint = Color(0xFF64748B),
-                        modifier = Modifier
-                            .size(20.dp)
-                            .pointerInput(Unit) {
-                                detectDragGestures { change, dragAmount ->
-                                    change.consume()
-                                    onDrag(dragAmount.x, dragAmount.y)
-                                }
-                            }
-                    )
-
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .background(Color(0xFF1A2330), RoundedCornerShape(14.dp))
-                            .pointerInput(Unit) {
-                                awaitPointerEventScope {
-                                    while (true) {
-                                        val event = awaitPointerEvent(PointerEventPass.Initial)
-                                        if (event.changes.any { it.changedToDown() }) {
-                                            onRequestInputFocus {
-                                                try {
-                                                    mainFocusRequester.requestFocus()
-                                                    keyboardController?.show()
-                                                } catch (_: Exception) {
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            .padding(horizontal = 10.dp, vertical = 8.dp)
-                    ) {
-                        BasicTextField(
-                            value = state.inputText,
-                            onValueChange = onTextChange,
-                            singleLine = true,
-                            textStyle = TextStyle(color = Color.White, fontSize = 13.sp),
-                            cursorBrush = SolidColor(Color(0xFFF97316)),
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                            keyboardActions = KeyboardActions(onSend = { onSend() }),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .focusRequester(mainFocusRequester)
-                                .onFocusChanged { onFocusChanged(it.isFocused) },
-                            decorationBox = { inner ->
-                                if (state.inputText.isEmpty()) {
-                                    Text(
-                                        text = if (state.isListening) "Dinleniyor..." else "Komut yazın veya konuşun...",
-                                        color = if (state.isListening) Color(0xFFFCA5A5) else Color(0xFF64748B),
-                                        fontSize = 12.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                inner()
-                            }
-                        )
-                    }
-
-                    Surface(
-                        onClick = onToggleLocale,
-                        shape = RoundedCornerShape(10.dp),
-                        color = Color(0xFF1F2A38)
+            // Main translucent glass pill
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = Color(0xD90E141C),
+                border = BorderStroke(1.dp, Color(0x5594A3B8)),
+                shadowElevation = 10.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                if (state.askQuestion != null) {
+                    // Inline ask_user confirmation / reply panel
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = if (state.sttLocale == AppConfig.DEFAULT_STT_LOCALE) "TR" else "EN",
-                            color = Color(0xFF38BDF8),
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp)
+                            text = state.askQuestion,
+                            color = Color(0xFFF8FAFC),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium
                         )
-                    }
-
-                    IconButton(
-                        onClick = onMicClick,
-                        modifier = Modifier
-                            .size(34.dp)
-                            .background(micBg, CircleShape)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Mic,
-                            contentDescription = "Sesli komut",
-                            tint = Color.White,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-
-                    IconButton(
-                        onClick = onSend,
-                        enabled = state.inputText.isNotBlank(),
-                        modifier = Modifier
-                            .size(34.dp)
-                            .background(
-                                if (state.inputText.isNotBlank()) Color(0xFFF97316) else Color(0xFF1F2A38),
-                                CircleShape
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = {
+                                    askInput = ""
+                                    onAskReply("Evet")
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF22C55E)),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Evet", fontSize = 12.sp)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    askInput = ""
+                                    onAskReply("Hayır")
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Hayır", fontSize = 12.sp, color = Color(0xFFFCA5A5))
+                            }
+                            Button(
+                                onClick = onEmergencyStop,
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))
+                            ) {
+                                Text("Durdur", fontSize = 12.sp)
+                            }
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF1A2330), RoundedCornerShape(12.dp))
+                                .pointerInput(Unit) {
+                                    awaitPointerEventScope {
+                                        while (true) {
+                                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                                            if (event.changes.any { it.changedToDown() }) {
+                                                onRequestInputFocus {
+                                                    try {
+                                                        askFocusRequester.requestFocus()
+                                                        keyboardController?.show()
+                                                    } catch (_: Exception) {
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            BasicTextField(
+                                value = askInput,
+                                onValueChange = { askInput = it },
+                                singleLine = true,
+                                textStyle = TextStyle(color = Color.White, fontSize = 13.sp),
+                                cursorBrush = SolidColor(Color(0xFFF97316)),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .focusRequester(askFocusRequester)
+                                    .onFocusChanged { onFocusChanged(it.isFocused) },
+                                decorationBox = { inner ->
+                                    if (askInput.isEmpty()) {
+                                        Text("Özel yanıt yazın...", color = Color(0xFF64748B), fontSize = 13.sp)
+                                    }
+                                    inner()
+                                }
                             )
+                            Surface(
+                                onClick = {
+                                    val r = askInput.trim()
+                                    askInput = ""
+                                    onAskReply(r)
+                                },
+                                shape = CircleShape,
+                                color = Color(0xFF1F2A38),
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.Send,
+                                        contentDescription = "Yanıtla",
+                                        tint = Color(0xFFF97316),
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else if (state.isRunningAgent) {
+                    // Live status + emergency red Stop button
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.AutoMirrored.Filled.Send,
-                            contentDescription = "Gönder",
-                            tint = if (state.inputText.isNotBlank()) Color(0xFF0B0F14) else Color(0xFF64748B),
-                            modifier = Modifier.size(16.dp)
+                            imageVector = Icons.Filled.DragIndicator,
+                            contentDescription = "Taşı",
+                            tint = Color(0xFF64748B),
+                            modifier = Modifier
+                                .size(20.dp)
+                                .pointerInput(Unit) {
+                                    detectDragGestures { change, dragAmount ->
+                                        change.consume()
+                                        onDrag(dragAmount.x, dragAmount.y)
+                                    }
+                                }
                         )
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .background(Color(0xFFF97316), CircleShape)
+                        )
+                        Text(
+                            text = if (state.step > 0) "Adım ${state.step} · ${state.statusText}" else state.statusText,
+                            color = Color(0xFFF1F5F9),
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = onEmergencyStop,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444)),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.height(34.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Stop,
+                                contentDescription = "Durdur",
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Durdur", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
                     }
-
-                    IconButton(onClick = onClose, modifier = Modifier.size(28.dp)) {
+                } else {
+                    // Idle input bar with non-overlapping 34dp circular Surface buttons
+                    val sendEnabled = state.inputText.isNotBlank()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         Icon(
-                            imageVector = Icons.Filled.Close,
-                            contentDescription = "Çubuğu kapat",
-                            tint = Color(0xFF94A3B8),
-                            modifier = Modifier.size(16.dp)
+                            imageVector = Icons.Filled.DragIndicator,
+                            contentDescription = "Taşı",
+                            tint = Color(0xFF64748B),
+                            modifier = Modifier
+                                .size(20.dp)
+                                .pointerInput(Unit) {
+                                    detectDragGestures { change, dragAmount ->
+                                        change.consume()
+                                        onDrag(dragAmount.x, dragAmount.y)
+                                    }
+                                }
                         )
+
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .background(Color(0xFF1A2330), RoundedCornerShape(14.dp))
+                                .pointerInput(Unit) {
+                                    awaitPointerEventScope {
+                                        while (true) {
+                                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                                            if (event.changes.any { it.changedToDown() }) {
+                                                onRequestInputFocus {
+                                                    try {
+                                                        mainFocusRequester.requestFocus()
+                                                        keyboardController?.show()
+                                                    } catch (_: Exception) {
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            BasicTextField(
+                                value = state.inputText,
+                                onValueChange = onTextChange,
+                                singleLine = true,
+                                textStyle = TextStyle(color = Color.White, fontSize = 13.sp),
+                                cursorBrush = SolidColor(Color(0xFFF97316)),
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                                keyboardActions = KeyboardActions(onSend = { onSend() }),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .focusRequester(mainFocusRequester)
+                                    .onFocusChanged { onFocusChanged(it.isFocused) },
+                                decorationBox = { inner ->
+                                    if (state.inputText.isEmpty()) {
+                                        Text(
+                                            text = if (state.isListening) "Dinleniyor..." else "Komut yazın veya konuşun...",
+                                            color = if (state.isListening) Color(0xFFFCA5A5) else Color(0xFF64748B),
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    inner()
+                                }
+                            )
+                        }
+
+                        Surface(
+                            onClick = onToggleLocale,
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color(0xFF1F2A38)
+                        ) {
+                            Text(
+                                text = if (state.sttLocale == AppConfig.DEFAULT_STT_LOCALE) "TR" else "EN",
+                                color = Color(0xFF38BDF8),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 6.dp)
+                            )
+                        }
+
+                        Surface(
+                            onClick = onMicClick,
+                            shape = CircleShape,
+                            color = micBg,
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Filled.Mic,
+                                    contentDescription = "Sesli komut",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+
+                        Surface(
+                            onClick = onSend,
+                            enabled = sendEnabled,
+                            shape = CircleShape,
+                            color = if (sendEnabled) Color(0xFFF97316) else Color(0xFF1F2A38),
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.Send,
+                                    contentDescription = "Gönder",
+                                    tint = if (sendEnabled) Color(0xFF0B0F14) else Color(0xFF64748B),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+
+                        Surface(
+                            onClick = onClose,
+                            shape = CircleShape,
+                            color = Color(0xFF1F2A38),
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = "Çubuğu kapat",
+                                    tint = Color(0xFF94A3B8),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }
