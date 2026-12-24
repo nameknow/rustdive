@@ -123,11 +123,24 @@ impl GeminiProvider {
         let declarations: Vec<Value> = tools
             .iter()
             .map(|t| {
-                json!({
-                    "name": t.name,
-                    "description": t.description,
-                    "parameters": t.parameters
-                })
+                let has_properties = t
+                    .parameters
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .map(|m| !m.is_empty())
+                    .unwrap_or(false);
+                if has_properties {
+                    json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters
+                    })
+                } else {
+                    json!({
+                        "name": t.name,
+                        "description": t.description
+                    })
+                }
             })
             .collect();
 
@@ -263,6 +276,22 @@ mod tests {
     use crate::tools::all_tool_definitions;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn omits_parameters_for_zero_arg_tools() {
+        let req = GeminiProvider::build_request_body(
+            "sys",
+            &[Message::UserText("test".to_string())],
+            &all_tool_definitions(),
+        );
+        let decls = req["tools"][0]["functionDeclarations"].as_array().unwrap();
+        let get_ui = decls.iter().find(|d| d["name"] == "get_ui_tree").unwrap();
+        assert!(get_ui.get("parameters").is_none());
+        let screenshot = decls.iter().find(|d| d["name"] == "take_screenshot").unwrap();
+        assert!(screenshot.get("parameters").is_none());
+        let tap = decls.iter().find(|d| d["name"] == "tap_id").unwrap();
+        assert!(tap.get("parameters").is_some());
+    }
 
     #[test]
     fn serializes_and_preserves_thought_signature_and_inline_image() {

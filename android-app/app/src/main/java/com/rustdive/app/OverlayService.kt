@@ -1,11 +1,13 @@
 package com.rustdive.app
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
 import android.os.Build
@@ -13,6 +15,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.WindowManager
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
@@ -57,11 +60,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -70,6 +78,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
@@ -201,11 +210,17 @@ class OverlayService : Service() {
         ensureNotificationChannel()
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
+            val hasMicPermission = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            val fgsType = if (hasMicPermission) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            )
+            }
+            startForeground(NOTIFICATION_ID, notification, fgsType)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -234,6 +249,7 @@ class OverlayService : Service() {
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
@@ -251,6 +267,12 @@ class OverlayService : Service() {
             setViewTreeLifecycleOwner(owner)
             setViewTreeViewModelStoreOwner(owner)
             setViewTreeSavedStateRegistryOwner(owner)
+            setOnTouchListener { _, event ->
+                if (event.action == MotionEvent.ACTION_OUTSIDE && uiState.value.askQuestion == null) {
+                    setFocusable(false)
+                }
+                false
+            }
             setContent {
                 MaterialTheme(
                     colorScheme = darkColorScheme(
@@ -265,6 +287,7 @@ class OverlayService : Service() {
                     FloatingGlassBar(
                         state = state,
                         onTextChange = { text -> uiState.update { it.copy(inputText = text) } },
+                        onRequestInputFocus = { onReady -> setFocusable(true, onReady) },
                         onFocusChanged = { focused -> setFocusable(focused || state.askQuestion != null) },
                         onToggleLocale = { toggleLocale() },
                         onMicClick = { toggleMic() },
@@ -296,7 +319,7 @@ class OverlayService : Service() {
         lifecycleOwner = null
     }
 
-    private fun setFocusable(focusable: Boolean) {
+    private fun setFocusable(focusable: Boolean, onUpdated: (() -> Unit)? = null) {
         mainHandler.post {
             val view = overlayView ?: return@post
             val currentFlags = layoutParams.flags
@@ -312,6 +335,7 @@ class OverlayService : Service() {
                 } catch (_: Exception) {
                 }
             }
+            onUpdated?.invoke()
         }
     }
 
@@ -552,6 +576,7 @@ class OverlayService : Service() {
 private fun FloatingGlassBar(
     state: OverlayUiState,
     onTextChange: (String) -> Unit,
+    onRequestInputFocus: (() -> Unit) -> Unit,
     onFocusChanged: (Boolean) -> Unit,
     onToggleLocale: () -> Unit,
     onMicClick: () -> Unit,
@@ -563,6 +588,10 @@ private fun FloatingGlassBar(
     onDrag: (Float, Float) -> Unit
 ) {
     var askInput by remember { mutableStateOf("") }
+    val mainFocusRequester = remember { FocusRequester() }
+    val askFocusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
+
     val micBg by animateColorAsState(
         targetValue = if (state.isListening) Color(0xFFEF4444) else Color(0xFF1F2A38),
         label = "micBg"
@@ -662,6 +691,22 @@ private fun FloatingGlassBar(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(Color(0xFF1A2330), RoundedCornerShape(12.dp))
+                            .pointerInput(Unit) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                                        if (event.changes.any { it.changedToDown() }) {
+                                            onRequestInputFocus {
+                                                try {
+                                                    askFocusRequester.requestFocus()
+                                                    keyboardController?.show()
+                                                } catch (_: Exception) {
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             .padding(horizontal = 10.dp, vertical = 6.dp)
                     ) {
                         BasicTextField(
@@ -672,6 +717,7 @@ private fun FloatingGlassBar(
                             cursorBrush = SolidColor(Color(0xFFF97316)),
                             modifier = Modifier
                                 .weight(1f)
+                                .focusRequester(askFocusRequester)
                                 .onFocusChanged { onFocusChanged(it.isFocused) },
                             decorationBox = { inner ->
                                 if (askInput.isEmpty()) {
@@ -774,6 +820,22 @@ private fun FloatingGlassBar(
                         modifier = Modifier
                             .weight(1f)
                             .background(Color(0xFF1A2330), RoundedCornerShape(14.dp))
+                            .pointerInput(Unit) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                                        if (event.changes.any { it.changedToDown() }) {
+                                            onRequestInputFocus {
+                                                try {
+                                                    mainFocusRequester.requestFocus()
+                                                    keyboardController?.show()
+                                                } catch (_: Exception) {
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             .padding(horizontal = 10.dp, vertical = 8.dp)
                     ) {
                         BasicTextField(
@@ -786,6 +848,7 @@ private fun FloatingGlassBar(
                             keyboardActions = KeyboardActions(onSend = { onSend() }),
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .focusRequester(mainFocusRequester)
                                 .onFocusChanged { onFocusChanged(it.isFocused) },
                             decorationBox = { inner ->
                                 if (state.inputText.isEmpty()) {

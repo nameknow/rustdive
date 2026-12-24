@@ -8,6 +8,7 @@ use quick_xml::Reader;
 const MAX_ELEMENTS: usize = 150;
 const MAX_LABEL_CHARS: usize = 80;
 const DEDUP_PX: i32 = 4;
+const OWN_PACKAGE_NAME: &str = "com.rustdive.app";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrunedElement {
@@ -26,6 +27,7 @@ pub struct PrunedUiTree {
 
 #[derive(Debug, Clone)]
 struct RawNode {
+    package: String,
     class: String,
     text: String,
     content_desc: String,
@@ -46,6 +48,7 @@ struct RawNode {
 impl RawNode {
     fn from_start(e: &BytesStart<'_>) -> Self {
         let mut node = Self {
+            package: String::new(),
             class: String::new(),
             text: String::new(),
             content_desc: String::new(),
@@ -71,6 +74,7 @@ impl RawNode {
             };
             let val_str = val.as_ref();
             match key {
+                b"package" => node.package = val_str.to_string(),
                 b"class" => node.class = val_str.to_string(),
                 b"text" => node.text = val_str.to_string(),
                 b"content-desc" => node.content_desc = val_str.to_string(),
@@ -157,7 +161,7 @@ impl RawNode {
 
     fn has_labeled_descendant(&self) -> bool {
         for child in &self.children {
-            if !child.visible {
+            if !child.visible || child.package == OWN_PACKAGE_NAME {
                 continue;
             }
             if !child.label_text().is_empty() || child.editable || child.has_labeled_descendant() {
@@ -228,7 +232,7 @@ fn collect_elements(
     out: &mut Vec<PrunedElement>,
     seen: &mut Vec<(String, (i32, i32))>,
 ) {
-    if !node.visible {
+    if !node.visible || node.package == OWN_PACKAGE_NAME {
         return;
     }
 
@@ -529,6 +533,20 @@ mod tests {
         assert_eq!(pruned.coords.get(&1), Some(&(540, 160)));
         assert_eq!(pruned.coords.get(&2), Some(&(310, 380)));
         assert_eq!(pruned.coords.get(&3), Some(&(260, 580)));
+    }
+
+    #[test]
+    fn excludes_own_rustdive_overlay_nodes() {
+        let xml = r#"<hierarchy>
+            <node package="com.rustdive.app" class="android.widget.FrameLayout" bounds="[0,0][1080,200]">
+                <node package="com.rustdive.app" class="android.widget.Button" text="Durdur" clickable="true" bounds="[800,50][1040,150]" />
+            </node>
+            <node package="com.android.settings" class="android.widget.Button" text="Bluetooth" clickable="true" bounds="[100,400][500,500]" />
+        </hierarchy>"#;
+        let pruned = prune_xml(xml).unwrap();
+        assert_eq!(pruned.element_count, 1);
+        assert!(pruned.text.contains("Bluetooth"));
+        assert!(!pruned.text.contains("Durdur"));
     }
 
     #[test]
