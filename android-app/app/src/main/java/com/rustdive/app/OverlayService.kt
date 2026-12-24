@@ -3,30 +3,215 @@ package com.rustdive.app
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.PixelFormat
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.view.Gravity
+import android.view.WindowManager
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DragIndicator
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.setViewTreeLifecycleOwner
+import androidx.lifecycle.setViewTreeViewModelStoreOwner
+import androidx.savedstate.SavedStateRegistry
+import androidx.savedstate.SavedStateRegistryController
+import androidx.savedstate.SavedStateRegistryOwner
+import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.roundToInt
 
-/**
- * Phase 2 minimal foreground service stub. Phase 3 replaces this with the full
- * floating glass bar, SpeechRecognizer STT, live status flow, and ask_user bar.
- */
+private data class OverlayUiState(
+    val inputText: String = "",
+    val sttLocale: String = AppConfig.DEFAULT_STT_LOCALE,
+    val isListening: Boolean = false,
+    val isRunningAgent: Boolean = false,
+    val step: Int = 0,
+    val statusText: String = "",
+    val bannerText: String? = null,
+    val bannerIsError: Boolean = false,
+    val askQuestion: String? = null
+)
+
+private class OverlayLifecycleOwner :
+    LifecycleOwner,
+    ViewModelStoreOwner,
+    SavedStateRegistryOwner {
+
+    private val lifecycleRegistry = LifecycleRegistry(this)
+    private val store = ViewModelStore()
+    private val savedStateController = SavedStateRegistryController.create(this)
+
+    override val lifecycle: Lifecycle
+        get() = lifecycleRegistry
+
+    override val viewModelStore: ViewModelStore
+        get() = store
+
+    override val savedStateRegistry: SavedStateRegistry
+        get() = savedStateController.savedStateRegistry
+
+    fun onCreate() {
+        savedStateController.performRestore(null)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+    }
+
+    fun onDestroy() {
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+        store.clear()
+    }
+}
+
 class OverlayService : Service() {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private lateinit var windowManager: WindowManager
+    private lateinit var configStore: ConfigStore
+    private lateinit var layoutParams: WindowManager.LayoutParams
+    private lateinit var speechHelper: SpeechHelper
+
+    private var overlayView: ComposeView? = null
+    private var lifecycleOwner: OverlayLifecycleOwner? = null
+    private var agentJob: Job? = null
+
+    private val uiState = MutableStateFlow(OverlayUiState())
+    private val pendingAskLock = Any()
+    private var pendingAskLatch: CountDownLatch? = null
+    private var pendingAskReply: AtomicReference<String>? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        configStore = ConfigStore(this)
+        ShizukuExecutor.init(this)
+
+        val initialConfig = configStore.load()
+        uiState.update { it.copy(sttLocale = initialConfig.sttLocale) }
+
+        speechHelper = SpeechHelper(
+            context = this,
+            onListeningChanged = { listening ->
+                uiState.update { it.copy(isListening = listening) }
+            },
+            onPartialResult = { partial ->
+                uiState.update { it.copy(inputText = partial, bannerText = null) }
+            },
+            onFinalResult = { finalText ->
+                uiState.update { it.copy(inputText = finalText, bannerText = null) }
+            },
+            onError = { err ->
+                uiState.update { it.copy(bannerText = err, bannerIsError = true) }
+            }
+        )
+
+        ShizukuExecutor.setAskUserHandler { question ->
+            awaitUserReply(question)
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            emergencyStop()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         ensureNotificationChannel()
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
         } else {
             startForeground(NOTIFICATION_ID, notification)
+        }
+
+        if (overlayView == null) {
+            attachOverlayView()
         }
         _isRunning.value = true
         return START_NOT_STICKY
@@ -34,7 +219,296 @@ class OverlayService : Service() {
 
     override fun onDestroy() {
         _isRunning.value = false
+        emergencyStop()
+        ShizukuExecutor.setAskUserHandler(null)
+        speechHelper.destroy()
+        detachOverlayView()
+        serviceScope.cancel()
         super.onDestroy()
+    }
+
+    private fun attachOverlayView() {
+        val density = resources.displayMetrics.density
+        layoutParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            x = 0
+            y = (48f * density).roundToInt()
+        }
+
+        val owner = OverlayLifecycleOwner()
+        owner.onCreate()
+        lifecycleOwner = owner
+
+        val view = ComposeView(this).apply {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setViewTreeLifecycleOwner(owner)
+            setViewTreeViewModelStoreOwner(owner)
+            setViewTreeSavedStateRegistryOwner(owner)
+            setContent {
+                MaterialTheme(
+                    colorScheme = darkColorScheme(
+                        primary = Color(0xFFF97316),
+                        secondary = Color(0xFF38BDF8),
+                        surface = Color(0xE610161E),
+                        onSurface = Color(0xFFF1F5F9),
+                        error = Color(0xFFEF4444)
+                    )
+                ) {
+                    val state by uiState.collectAsState()
+                    FloatingGlassBar(
+                        state = state,
+                        onTextChange = { text -> uiState.update { it.copy(inputText = text) } },
+                        onFocusChanged = { focused -> setFocusable(focused || state.askQuestion != null) },
+                        onToggleLocale = { toggleLocale() },
+                        onMicClick = { toggleMic() },
+                        onSend = { submitCommand() },
+                        onEmergencyStop = { emergencyStop() },
+                        onClose = { stopSelf() },
+                        onDismissBanner = { uiState.update { it.copy(bannerText = null) } },
+                        onAskReply = { reply -> resolveUserReply(reply) },
+                        onDrag = { dx, dy -> moveOverlay(dx, dy) }
+                    )
+                }
+            }
+        }
+
+        overlayView = view
+        windowManager.addView(view, layoutParams)
+    }
+
+    private fun detachOverlayView() {
+        val view = overlayView
+        overlayView = null
+        if (view != null) {
+            try {
+                windowManager.removeView(view)
+            } catch (_: Exception) {
+            }
+        }
+        lifecycleOwner?.onDestroy()
+        lifecycleOwner = null
+    }
+
+    private fun setFocusable(focusable: Boolean) {
+        mainHandler.post {
+            val view = overlayView ?: return@post
+            val currentFlags = layoutParams.flags
+            val targetFlags = if (focusable) {
+                currentFlags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+            } else {
+                currentFlags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+            }
+            if (currentFlags != targetFlags) {
+                layoutParams.flags = targetFlags
+                try {
+                    windowManager.updateViewLayout(view, layoutParams)
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun moveOverlay(dx: Float, dy: Float) {
+        val view = overlayView ?: return
+        layoutParams.x += dx.roundToInt()
+        layoutParams.y = (layoutParams.y + dy.roundToInt()).coerceAtLeast(0)
+        try {
+            windowManager.updateViewLayout(view, layoutParams)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun toggleLocale() {
+        val current = uiState.value.sttLocale
+        val next = if (current == AppConfig.DEFAULT_STT_LOCALE) {
+            AppConfig.EN_STT_LOCALE
+        } else {
+            AppConfig.DEFAULT_STT_LOCALE
+        }
+        uiState.update { it.copy(sttLocale = next) }
+        val cfg = configStore.load().copy(sttLocale = next)
+        configStore.save(cfg)
+    }
+
+    private fun toggleMic() {
+        speechHelper.toggle(uiState.value.sttLocale)
+    }
+
+    private fun submitCommand() {
+        val command = uiState.value.inputText.trim()
+        if (command.isEmpty() || uiState.value.isRunningAgent) return
+
+        val config = configStore.load()
+        if (config.activeApiKey().isBlank() || config.activeModelId().isBlank()) {
+            uiState.update {
+                it.copy(
+                    bannerText = "API anahtarı veya Model ID eksik. Uygulamadan ayarlayın.",
+                    bannerIsError = true
+                )
+            }
+            return
+        }
+
+        speechHelper.stop()
+        // Immediately restore FLAG_NOT_FOCUSABLE so taps/pastes hit underlying apps.
+        setFocusable(false)
+
+        uiState.update {
+            it.copy(
+                inputText = "",
+                isRunningAgent = true,
+                step = 0,
+                statusText = "Başlatılıyor...",
+                bannerText = null,
+                askQuestion = null
+            )
+        }
+
+        val configJson = config.toRustConfigJson()
+        val callback = object : RustBridge.AgentStatusCallback {
+            override fun onStatus(step: Int, phase: String, message: String) {
+                uiState.update {
+                    it.copy(
+                        step = step,
+                        statusText = message
+                    )
+                }
+            }
+
+            override fun onFinished(summary: String) {
+                uiState.update {
+                    it.copy(
+                        isRunningAgent = false,
+                        statusText = "",
+                        askQuestion = null,
+                        bannerText = summary,
+                        bannerIsError = false
+                    )
+                }
+            }
+
+            override fun onError(error: String) {
+                uiState.update {
+                    it.copy(
+                        isRunningAgent = false,
+                        statusText = "",
+                        askQuestion = null,
+                        bannerText = error,
+                        bannerIsError = true
+                    )
+                }
+            }
+        }
+
+        agentJob = serviceScope.launch {
+            try {
+                val rawResult = RustBridge.nativeRunAgent(
+                    configJson = configJson,
+                    command = command,
+                    executor = ShizukuExecutor,
+                    callback = callback
+                )
+                val json = JSONObject(rawResult)
+                if (json.optBoolean("ok", false)) {
+                    val summary = json.optString("summary", "Tamamlandı.")
+                    uiState.update {
+                        it.copy(
+                            isRunningAgent = false,
+                            statusText = "",
+                            askQuestion = null,
+                            bannerText = summary,
+                            bannerIsError = false
+                        )
+                    }
+                } else {
+                    val err = json.optString("error", "İşlem başarısız.")
+                    uiState.update {
+                        it.copy(
+                            isRunningAgent = false,
+                            statusText = "",
+                            askQuestion = null,
+                            bannerText = err,
+                            bannerIsError = true
+                        )
+                    }
+                }
+            } catch (t: Throwable) {
+                uiState.update {
+                    it.copy(
+                        isRunningAgent = false,
+                        statusText = "",
+                        askQuestion = null,
+                        bannerText = t.message ?: "Beklenmeyen hata",
+                        bannerIsError = true
+                    )
+                }
+            } finally {
+                setFocusable(false)
+            }
+        }
+    }
+
+    private fun awaitUserReply(question: String): String {
+        val latch = CountDownLatch(1)
+        val replyRef = AtomicReference("Kullanıcı iptal etti.")
+        synchronized(pendingAskLock) {
+            pendingAskLatch?.countDown()
+            pendingAskLatch = latch
+            pendingAskReply = replyRef
+        }
+
+        uiState.update { it.copy(askQuestion = question, statusText = "Onay bekleniyor...") }
+        setFocusable(true)
+
+        latch.await()
+
+        uiState.update { it.copy(askQuestion = null) }
+        setFocusable(false)
+        return replyRef.get()
+    }
+
+    private fun resolveUserReply(reply: String) {
+        synchronized(pendingAskLock) {
+            pendingAskReply?.set(reply.ifBlank { "Tamam" })
+            pendingAskLatch?.countDown()
+            pendingAskLatch = null
+            pendingAskReply = null
+        }
+        uiState.update { it.copy(askQuestion = null) }
+        setFocusable(false)
+    }
+
+    private fun emergencyStop() {
+        try {
+            RustBridge.nativeCancelAgent()
+        } catch (_: Throwable) {
+        }
+        synchronized(pendingAskLock) {
+            pendingAskReply?.set("İşlem kullanıcı tarafından durduruldu.")
+            pendingAskLatch?.countDown()
+            pendingAskLatch = null
+            pendingAskReply = null
+        }
+        agentJob?.cancel()
+        agentJob = null
+        speechHelper.stop()
+        setFocusable(false)
+        uiState.update {
+            it.copy(
+                isRunningAgent = false,
+                statusText = "",
+                askQuestion = null,
+                bannerText = "Durduruldu.",
+                bannerIsError = true
+            )
+        }
     }
 
     private fun ensureNotificationChannel() {
@@ -47,19 +521,343 @@ class OverlayService : Service() {
         nm.createNotificationChannel(channel)
     }
 
-    private fun buildNotification(): Notification =
-        NotificationCompat.Builder(this, CHANNEL_ID)
+    private fun buildNotification(): Notification {
+        val stopIntent = Intent(this, OverlayService::class.java).apply { action = ACTION_STOP }
+        val stopPending = PendingIntent.getService(
+            this,
+            0,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(getString(R.string.overlay_notification_title))
             .setContentText(getString(R.string.overlay_notification_text))
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .setOngoing(true)
+            .addAction(android.R.drawable.ic_media_pause, "Kapat", stopPending)
             .build()
+    }
 
     companion object {
         private const val CHANNEL_ID = "rustdive_overlay"
         private const val NOTIFICATION_ID = 1001
+        private const val ACTION_STOP = "com.rustdive.app.ACTION_STOP"
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+    }
+}
+
+@Composable
+private fun FloatingGlassBar(
+    state: OverlayUiState,
+    onTextChange: (String) -> Unit,
+    onFocusChanged: (Boolean) -> Unit,
+    onToggleLocale: () -> Unit,
+    onMicClick: () -> Unit,
+    onSend: () -> Unit,
+    onEmergencyStop: () -> Unit,
+    onClose: () -> Unit,
+    onDismissBanner: () -> Unit,
+    onAskReply: (String) -> Unit,
+    onDrag: (Float, Float) -> Unit
+) {
+    var askInput by remember { mutableStateOf("") }
+    val micBg by animateColorAsState(
+        targetValue = if (state.isListening) Color(0xFFEF4444) else Color(0xFF1F2A38),
+        label = "micBg"
+    )
+
+    Column(
+        modifier = Modifier
+            .widthIn(min = 290.dp, max = 356.dp)
+            .padding(horizontal = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        // Optional 1-line summary / error banner
+        state.bannerText?.let { banner ->
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = Color(0xE610161E),
+                border = BorderStroke(
+                    1.dp,
+                    if (state.bannerIsError) Color(0xAAEF4444) else Color(0xAA4ADE80)
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = banner,
+                        color = if (state.bannerIsError) Color(0xFFFCA5A5) else Color(0xFF86EFAC),
+                        fontSize = 12.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = onDismissBanner, modifier = Modifier.size(28.dp)) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "Kapat",
+                            tint = Color(0xFF94A3B8),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Main translucent glass pill
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = Color(0xD90E141C),
+            border = BorderStroke(1.dp, Color(0x5594A3B8)),
+            shadowElevation = 10.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            if (state.askQuestion != null) {
+                // Inline ask_user confirmation / reply panel
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = state.askQuestion,
+                        color = Color(0xFFF8FAFC),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                askInput = ""
+                                onAskReply("Evet")
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF22C55E)),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Evet", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                askInput = ""
+                                onAskReply("Hayır")
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Hayır", fontSize = 12.sp, color = Color(0xFFFCA5A5))
+                        }
+                        Button(
+                            onClick = onEmergencyStop,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))
+                        ) {
+                            Text("Durdur", fontSize = 12.sp)
+                        }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFF1A2330), RoundedCornerShape(12.dp))
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        BasicTextField(
+                            value = askInput,
+                            onValueChange = { askInput = it },
+                            singleLine = true,
+                            textStyle = TextStyle(color = Color.White, fontSize = 13.sp),
+                            cursorBrush = SolidColor(Color(0xFFF97316)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .onFocusChanged { onFocusChanged(it.isFocused) },
+                            decorationBox = { inner ->
+                                if (askInput.isEmpty()) {
+                                    Text("Özel yanıt yazın...", color = Color(0xFF64748B), fontSize = 13.sp)
+                                }
+                                inner()
+                            }
+                        )
+                        IconButton(
+                            onClick = {
+                                val r = askInput.trim()
+                                askInput = ""
+                                onAskReply(r)
+                            },
+                            modifier = Modifier.size(30.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                contentDescription = "Yanıtla",
+                                tint = Color(0xFFF97316),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            } else if (state.isRunningAgent) {
+                // Live status + emergency red Stop button
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.DragIndicator,
+                        contentDescription = "Taşı",
+                        tint = Color(0xFF64748B),
+                        modifier = Modifier
+                            .size(20.dp)
+                            .pointerInput(Unit) {
+                                detectDragGestures { change, dragAmount ->
+                                    change.consume()
+                                    onDrag(dragAmount.x, dragAmount.y)
+                                }
+                            }
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .background(Color(0xFFF97316), CircleShape)
+                    )
+                    Text(
+                        text = if (state.step > 0) "Adım ${state.step} · ${state.statusText}" else state.statusText,
+                        color = Color(0xFFF1F5F9),
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = onEmergencyStop,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444)),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Stop,
+                            contentDescription = "Durdur",
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Durdur", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            } else {
+                // Idle input bar with drag handle, text input, TR/EN toggle, mic, send, close
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.DragIndicator,
+                        contentDescription = "Taşı",
+                        tint = Color(0xFF64748B),
+                        modifier = Modifier
+                            .size(20.dp)
+                            .pointerInput(Unit) {
+                                detectDragGestures { change, dragAmount ->
+                                    change.consume()
+                                    onDrag(dragAmount.x, dragAmount.y)
+                                }
+                            }
+                    )
+
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .background(Color(0xFF1A2330), RoundedCornerShape(14.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        BasicTextField(
+                            value = state.inputText,
+                            onValueChange = onTextChange,
+                            singleLine = true,
+                            textStyle = TextStyle(color = Color.White, fontSize = 13.sp),
+                            cursorBrush = SolidColor(Color(0xFFF97316)),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                            keyboardActions = KeyboardActions(onSend = { onSend() }),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { onFocusChanged(it.isFocused) },
+                            decorationBox = { inner ->
+                                if (state.inputText.isEmpty()) {
+                                    Text(
+                                        text = if (state.isListening) "Dinleniyor..." else "Komut yazın veya konuşun...",
+                                        color = if (state.isListening) Color(0xFFFCA5A5) else Color(0xFF64748B),
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                inner()
+                            }
+                        )
+                    }
+
+                    Surface(
+                        onClick = onToggleLocale,
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xFF1F2A38)
+                    ) {
+                        Text(
+                            text = if (state.sttLocale == AppConfig.DEFAULT_STT_LOCALE) "TR" else "EN",
+                            color = Color(0xFF38BDF8),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp)
+                        )
+                    }
+
+                    IconButton(
+                        onClick = onMicClick,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .background(micBg, CircleShape)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Mic,
+                            contentDescription = "Sesli komut",
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+
+                    IconButton(
+                        onClick = onSend,
+                        enabled = state.inputText.isNotBlank(),
+                        modifier = Modifier
+                            .size(34.dp)
+                            .background(
+                                if (state.inputText.isNotBlank()) Color(0xFFF97316) else Color(0xFF1F2A38),
+                                CircleShape
+                            )
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Send,
+                            contentDescription = "Gönder",
+                            tint = if (state.inputText.isNotBlank()) Color(0xFF0B0F14) else Color(0xFF64748B),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+
+                    IconButton(onClick = onClose, modifier = Modifier.size(28.dp)) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "Çubuğu kapat",
+                            tint = Color(0xFF94A3B8),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+        }
     }
 }
