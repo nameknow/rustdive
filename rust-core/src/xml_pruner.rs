@@ -5,8 +5,11 @@ use image::imageops::FilterType;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 
-const MAX_ELEMENTS: usize = 150;
-const MAX_LABEL_CHARS: usize = 80;
+pub const MAX_ELEMENTS: usize = 80;
+pub const MAX_LABEL_CHARS: usize = 60;
+const MAX_STATIC_ELEMENTS: usize = 15;
+const MAX_STATIC_RAW_CHARS: usize = 90;
+const MAX_STATIC_LABEL_CHARS: usize = 40;
 const DEDUP_PX: i32 = 4;
 const OWN_PACKAGE_NAME: &str = "com.rustdive.app";
 
@@ -18,10 +21,19 @@ pub struct PrunedElement {
     pub center: (i32, i32),
 }
 
+impl PrunedElement {
+    pub fn is_interactive(&self) -> bool {
+        self.flags
+            .iter()
+            .any(|f| matches!(*f, "edit" | "click" | "long_click" | "checkable" | "checked"))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PrunedUiTree {
     pub text: String,
     pub coords: HashMap<u32, (i32, i32)>,
+    pub elements: Vec<PrunedElement>,
     pub element_count: usize,
 }
 
@@ -99,17 +111,20 @@ impl RawNode {
         node
     }
 
-    fn label_text(&self) -> String {
+    fn raw_label(&self) -> &str {
         let t = self.text.trim();
+        if !t.is_empty() {
+            return t;
+        }
         let d = self.content_desc.trim();
-        let chosen = if !t.is_empty() {
-            t
-        } else if !d.is_empty() {
-            d
-        } else {
-            ""
-        };
-        normalize_and_truncate(chosen, MAX_LABEL_CHARS)
+        if !d.is_empty() {
+            return d;
+        }
+        ""
+    }
+
+    fn label_text(&self, max_chars: usize) -> String {
+        normalize_and_truncate(self.raw_label(), max_chars)
     }
 
     fn short_resource_id(&self) -> String {
@@ -164,7 +179,7 @@ impl RawNode {
             if !child.visible || child.package == OWN_PACKAGE_NAME {
                 continue;
             }
-            if !child.label_text().is_empty() || child.editable || child.has_labeled_descendant() {
+            if !child.raw_label().is_empty() || child.editable || child.has_labeled_descendant() {
                 return true;
             }
         }
@@ -184,7 +199,6 @@ fn normalize_and_truncate(input: &str, max_chars: usize) -> String {
 }
 
 fn parse_bounds(bounds: &str) -> Option<(i32, i32, i32, i32)> {
-    // Expected format: [x1,y1][x2,y2]
     let trimmed = bounds.trim();
     let rest = trimmed.strip_prefix('[')?;
     let (first, second) = rest.split_once("][")?;
@@ -242,10 +256,15 @@ fn collect_elements(
     let effective_checkable = node.checkable || inherited.checkable;
     let effective_checked = node.checked || inherited.checked;
 
-    let label_raw = node.label_text();
+    let raw_lbl = node.raw_label();
     let has_labeled_desc = node.has_labeled_descendant();
     let is_directly_interactive =
         node.clickable || node.long_clickable || node.checkable || node.editable;
+    let is_effectively_interactive = node.editable
+        || effective_clickable
+        || effective_long_clickable
+        || effective_checkable
+        || effective_checked;
     let is_container = node.is_container_class();
 
     let mut emitted_self = false;
@@ -259,39 +278,40 @@ fn collect_elements(
     if let Some((x1, y1, x2, y2)) = valid_bounds {
         let center = ((x1 + x2) / 2, (y1 + y2) / 2);
 
-        let should_emit = if node.editable {
-            // Editable fields are always kept even when empty.
+        // Drop long non-interactive static descriptions (app blurbs, legal text, subtitles).
+        let is_bloated_static =
+            !is_effectively_interactive && raw_lbl.chars().count() > MAX_STATIC_RAW_CHARS;
+
+        let should_emit = if is_bloated_static {
+            false
+        } else if node.editable {
             true
-        } else if !label_raw.is_empty() {
-            // Labeled node (text or content-desc), skipping pure containers that wrap labeled children.
+        } else if !raw_lbl.is_empty() {
             !(is_container && has_labeled_desc && !is_directly_interactive)
         } else if is_directly_interactive && !has_labeled_desc {
-            // Leaf interactive node with no text/desc (e.g. icon button).
             true
         } else if node.scrollable && !has_labeled_desc {
-            // Empty scrollable container.
             true
         } else {
             false
         };
 
-        // If this is a clickable wrapper container whose children carry labels, skip emitting the
-        // container itself so the inherited clickability lands cleanly on the labeled child.
         let defer_to_children = !node.editable
-            && label_raw.is_empty()
+            && raw_lbl.is_empty()
             && is_container
             && has_labeled_desc;
 
         if should_emit && !defer_to_children {
-            let final_label = if !label_raw.is_empty() {
-                label_raw
+            let max_lbl = if is_effectively_interactive {
+                MAX_LABEL_CHARS
             } else {
-                let short_id = node.short_resource_id();
-                if !short_id.is_empty() {
-                    short_id
-                } else {
-                    String::new()
-                }
+                MAX_STATIC_LABEL_CHARS
+            };
+            let label_clean = node.label_text(max_lbl);
+            let final_label = if !label_clean.is_empty() {
+                label_clean
+            } else {
+                node.short_resource_id()
             };
 
             let mut flags = Vec::new();
@@ -321,7 +341,6 @@ fn collect_elements(
                 flags.push("disabled");
             }
 
-            // Skip completely empty non-editable nodes with no flags and no label.
             let is_useful = !final_label.is_empty() || node.editable || !flags.is_empty();
             if is_useful {
                 let is_dup = seen.iter().any(|(l, (sx, sy))| {
@@ -330,10 +349,9 @@ fn collect_elements(
                         && (sy - center.1).abs() <= DEDUP_PX
                 });
                 if !is_dup {
-                    let id = (out.len() as u32) + 1;
                     seen.push((final_label.clone(), center));
                     out.push(PrunedElement {
-                        id,
+                        id: 0, // assigned after interactive/static filtering
                         label: final_label,
                         flags,
                         center,
@@ -344,9 +362,6 @@ fn collect_elements(
         }
     }
 
-    // Recurse into children. If we already emitted this node with its own interactive flags
-    // and it has no labeled children, no need to keep walking, otherwise walk so inner labeled
-    // elements inherit clickability or get picked up.
     let next_inherited = if emitted_self {
         InheritedFlags::default()
     } else {
@@ -400,16 +415,37 @@ pub fn prune_xml(raw_xml: &str) -> Result<PrunedUiTree, String> {
         }
     }
 
-    let mut elements = Vec::new();
+    let mut collected = Vec::new();
     let mut seen = Vec::new();
     for root in &roots {
-        collect_elements(root, InheritedFlags::default(), &mut elements, &mut seen);
+        collect_elements(root, InheritedFlags::default(), &mut collected, &mut seen);
     }
 
-    let total = elements.len();
-    let truncated = total.saturating_sub(MAX_ELEMENTS);
-    if total > MAX_ELEMENTS {
-        elements.truncate(MAX_ELEMENTS);
+    // Limit static clutter and guarantee interactive elements are never crowded out of MAX_ELEMENTS.
+    let interactive_count = collected.iter().filter(|e| e.is_interactive()).count();
+    let static_budget = MAX_ELEMENTS
+        .saturating_sub(interactive_count)
+        .min(MAX_STATIC_ELEMENTS);
+
+    let mut elements = Vec::with_capacity(collected.len().min(MAX_ELEMENTS));
+    let mut kept_static = 0usize;
+    let mut dropped = 0usize;
+
+    for mut el in collected {
+        if el.is_interactive() {
+            if elements.len() < MAX_ELEMENTS {
+                el.id = (elements.len() as u32) + 1;
+                elements.push(el);
+            } else {
+                dropped += 1;
+            }
+        } else if kept_static < static_budget && elements.len() < MAX_ELEMENTS {
+            kept_static += 1;
+            el.id = (elements.len() as u32) + 1;
+            elements.push(el);
+        } else {
+            dropped += 1;
+        }
     }
 
     let mut coords = HashMap::with_capacity(elements.len());
@@ -429,8 +465,8 @@ pub fn prune_xml(raw_xml: &str) -> Result<PrunedUiTree, String> {
         }
     }
 
-    if truncated > 0 {
-        lines.push(format!("... (+{truncated} öğe daha)"));
+    if dropped > 0 {
+        lines.push(format!("... (+{dropped} öğe daha)"));
     }
 
     let text = if lines.is_empty() {
@@ -439,10 +475,12 @@ pub fn prune_xml(raw_xml: &str) -> Result<PrunedUiTree, String> {
         lines.join("\n")
     };
 
+    let element_count = elements.len();
     Ok(PrunedUiTree {
         text,
         coords,
-        element_count: elements.len(),
+        elements,
+        element_count,
     })
 }
 
@@ -490,14 +528,12 @@ mod tests {
   <node index="0" class="android.widget.FrameLayout" bounds="[0,0][1080,2400]" clickable="false" visible-to-user="true">
 "#,
         );
-        // Generate > 30 KB of empty wrapper containers.
         for i in 0..220 {
             raw.push_str(&format!(
                 r#"    <node index="{i}" class="android.widget.LinearLayout" package="com.example.settings" content-desc="" text="" resource-id="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" visible-to-user="true" bounds="[0,0][1080,2400]" />
 "#
             ));
         }
-        // Add meaningful interactive Turkish elements including inherited clickability.
         raw.push_str(
             r#"    <node index="300" class="android.widget.EditText" text="Ara" resource-id="com.android.settings:id/search" clickable="true" bounds="[100,100][980,220]" />
     <node index="301" class="android.widget.LinearLayout" clickable="true" bounds="[0,300][1080,460]">
@@ -533,6 +569,7 @@ mod tests {
         assert_eq!(pruned.coords.get(&1), Some(&(540, 160)));
         assert_eq!(pruned.coords.get(&2), Some(&(310, 380)));
         assert_eq!(pruned.coords.get(&3), Some(&(260, 580)));
+        assert_eq!(pruned.elements.len(), 3);
     }
 
     #[test]
@@ -550,15 +587,45 @@ mod tests {
     }
 
     #[test]
-    fn handles_turkish_unicode_truncation_without_panicking() {
+    fn handles_turkish_unicode_truncation_at_60_chars_without_panicking() {
         let long_tr = "İstanbul'da çağdaş öğretim görevlileri güneşli şafakta üzüm topluyor çğıİöşüÇĞÖŞÜ".repeat(3);
         let xml = format!(
             r#"<hierarchy><node class="android.widget.TextView" text="{long_tr}" clickable="true" bounds="[0,0][500,100]" /></hierarchy>"#
         );
         let pruned = prune_xml(&xml).unwrap();
         assert_eq!(pruned.element_count, 1);
+        assert!(pruned.elements[0].label.chars().count() <= MAX_LABEL_CHARS + 1);
         assert!(pruned.text.contains('…'));
         assert!(pruned.text.contains("İstanbul"));
+    }
+
+    #[test]
+    fn caps_at_80_elements_and_prunes_bloated_static_text() {
+        let mut xml = String::from("<hierarchy>");
+        xml.push_str(
+            r#"<node class="android.widget.TextView" text="Bu çok uzun bir statik açıklama paragrafıdır ve tıklanamaz olduğu için modele gereksiz token yükü oluşturmamalıdır, bu yüzden tamamen atılmalıdır." clickable="false" bounds="[0,0][900,80]" />"#,
+        );
+        for i in 0..30 {
+            let y1 = 100 + i * 20;
+            xml.push_str(&format!(
+                r#"<node class="android.widget.TextView" text="Statik {i}" clickable="false" bounds="[0,{y1}][300,{}]" />"#,
+                y1 + 15
+            ));
+        }
+        for i in 0..85 {
+            let y1 = 800 + i * 15;
+            xml.push_str(&format!(
+                r#"<node class="android.widget.Button" text="Buton {i}" clickable="true" bounds="[0,{y1}][300,{}]" />"#,
+                y1 + 12
+            ));
+        }
+        xml.push_str("</hierarchy>");
+
+        let pruned = prune_xml(&xml).unwrap();
+        assert_eq!(pruned.element_count, MAX_ELEMENTS);
+        assert!(!pruned.text.contains("gereksiz token yükü"));
+        assert!(pruned.elements.iter().all(|e| e.is_interactive()));
+        assert!(pruned.text.contains("öğe daha)"));
     }
 
     #[test]

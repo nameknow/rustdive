@@ -1,7 +1,9 @@
 pub mod agent;
 pub mod bridge;
 pub mod config;
+pub mod local_engine;
 pub mod providers;
+pub mod skills;
 pub mod tools;
 pub mod xml_pruner;
 
