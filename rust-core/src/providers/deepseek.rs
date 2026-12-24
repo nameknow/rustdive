@@ -134,12 +134,17 @@ impl DeepSeekProvider {
         let tool_defs: Vec<Value> = tools
             .iter()
             .map(|t| {
+                let params = if t.parameters.get("properties").is_none() {
+                    json!({"type": "object", "properties": {}})
+                } else {
+                    t.parameters.clone()
+                };
                 json!({
                     "type": "function",
                     "function": {
                         "name": t.name,
                         "description": t.description,
-                        "parameters": t.parameters
+                        "parameters": params
                     }
                 })
             })

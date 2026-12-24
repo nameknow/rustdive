@@ -136,13 +136,15 @@ pub fn parse_batch_step(item: &Value) -> Result<BatchStep, String> {
             Ok(BatchStep::PressKey { key })
         }
         "open_app" => Ok(BatchStep::OpenApp {
-            package_or_name: get_string(args, "package_or_name")?,
+            package_or_name: get_string(args, "package_or_name")
+                .or_else(|_| get_string(args, "pkg"))?,
         }),
         "wait_ms" => Ok(BatchStep::WaitMs {
             ms: get_u64(args, "ms")?.min(5000),
         }),
         "run_shell" => Ok(BatchStep::RunShell {
-            command: get_string(args, "command")?,
+            command: get_string(args, "command")
+                .or_else(|_| get_string(args, "cmd"))?,
         }),
         "batch_actions" | "finish" | "ask_user" | "get_ui_tree" | "take_screenshot" => Err(format!(
             "'{action_name}' aracı batch_actions içinde kullanılamaz."
@@ -215,153 +217,118 @@ pub fn parse_action_call(name: &str, args: &Value) -> Result<ActionCall, String>
     }
 }
 
-/// Returns all 14 tool definitions using Gemini-compatible JSON schemas
-/// (no `additionalProperties` or unsupported keywords).
+/// Returns all 14 ultra-compact Gemini/OpenAI-compatible tool definitions
+/// (>50% smaller total serialized JSON bytes vs v1's 4573 bytes).
 pub fn all_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: "get_ui_tree",
-            description: "Mevcut ekrandaki etkileşimli öğeleri kısa [id] listesi olarak okur. İlk turda gerekmiyorsa çağırma.",
-            parameters: json!({
-                "type": "object",
-                "properties": {}
-            }),
+            description: "UI [id]",
+            parameters: json!({}),
         },
         ToolDefinition {
             name: "take_screenshot",
-            description: "Yalnızca UI ağacı yetersizse (ikon, görsel, harita, canvas) ve aktif model vision destekliyorsa ekran görüntüsü alır (max 720px JPEG).",
-            parameters: json!({
-                "type": "object",
-                "properties": {}
-            }),
+            description: "Vision",
+            parameters: json!({}),
         },
         ToolDefinition {
             name: "tap_id",
-            description: "Son get_ui_tree çıktısındaki [id] öğesinin merkezine dokunur.",
+            description: "[id] bas",
             parameters: json!({
                 "type": "object",
-                "properties": {
-                    "id": { "type": "integer", "description": "get_ui_tree çıktısındaki öğe ID numarası" }
-                },
+                "properties": {"id": {"type": "integer"}},
                 "required": ["id"]
             }),
         },
         ToolDefinition {
             name: "tap_xy",
-            description: "Ham piksel koordinatına dokunur (genellikle screenshot sonrası).",
+            description: "xy bas",
             parameters: json!({
                 "type": "object",
-                "properties": {
-                    "x": { "type": "integer", "description": "X koordinatı" },
-                    "y": { "type": "integer", "description": "Y koordinatı" }
-                },
+                "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}},
                 "required": ["x", "y"]
             }),
         },
         ToolDefinition {
             name: "long_press",
-            description: "Belirtilen koordinata uzun basar.",
+            description: "Uzun",
             parameters: json!({
                 "type": "object",
-                "properties": {
-                    "x": { "type": "integer", "description": "X koordinatı" },
-                    "y": { "type": "integer", "description": "Y koordinatı" },
-                    "ms": { "type": "integer", "description": "Basılı tutma süresi (ms, varsayılan 800)" }
-                },
+                "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "ms": {"type": "integer"}},
                 "required": ["x", "y"]
             }),
         },
         ToolDefinition {
             name: "swipe",
-            description: "Başlangıç koordinatından bitiş koordinatına kaydırır.",
+            description: "Kaydır",
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "x1": { "type": "integer", "description": "Başlangıç X" },
-                    "y1": { "type": "integer", "description": "Başlangıç Y" },
-                    "x2": { "type": "integer", "description": "Bitiş X" },
-                    "y2": { "type": "integer", "description": "Bitiş Y" },
-                    "ms": { "type": "integer", "description": "Kaydırma süresi (ms, varsayılan 300)" }
+                    "x1": {"type": "integer"},
+                    "y1": {"type": "integer"},
+                    "x2": {"type": "integer"},
+                    "y2": {"type": "integer"},
+                    "ms": {"type": "integer"}
                 },
                 "required": ["x1", "y1", "x2", "y2"]
             }),
         },
         ToolDefinition {
             name: "type_text",
-            description: "Odaklı metin alanına metin yazar (Türkçe karakterleri destekler).",
+            description: "Yaz",
             parameters: json!({
                 "type": "object",
-                "properties": {
-                    "text": { "type": "string", "description": "Yazılacak metin" }
-                },
+                "properties": {"text": {"type": "string"}},
                 "required": ["text"]
             }),
         },
         ToolDefinition {
             name: "press_key",
-            description: "Sistem tuşuna basar: HOME, BACK, ENTER, DEL, RECENTS, TAB, ESCAPE, VOLUME_UP, VOLUME_DOWN, POWER, PASTE.",
+            description: "HOME/BACK/ENTER/DEL/RECENTS",
             parameters: json!({
                 "type": "object",
-                "properties": {
-                    "key": {
-                        "type": "string",
-                        "enum": ["HOME", "BACK", "ENTER", "DEL", "RECENTS", "TAB", "ESCAPE", "VOLUME_UP", "VOLUME_DOWN", "POWER", "PASTE"],
-                        "description": "Basılacak tuş adı"
-                    }
-                },
+                "properties": {"key": {"type": "string"}},
                 "required": ["key"]
             }),
         },
         ToolDefinition {
             name: "open_app",
-            description: "Uygulamayı paket adı veya görünen adıyla doğrudan açar.",
+            description: "Aç",
             parameters: json!({
                 "type": "object",
-                "properties": {
-                    "package_or_name": { "type": "string", "description": "Paket adı (örn. com.android.settings) veya uygulama adı" }
-                },
+                "properties": {"package_or_name": {"type": "string"}},
                 "required": ["package_or_name"]
             }),
         },
         ToolDefinition {
             name: "run_shell",
-            description: "Shizuku shell yetkisiyle doğrudan kabuk komutu çalıştırır (ayar, intent, paket listesi vb.).",
+            description: "Shell",
             parameters: json!({
                 "type": "object",
-                "properties": {
-                    "command": { "type": "string", "description": "Çalıştırılacak shell komutu" }
-                },
+                "properties": {"command": {"type": "string"}},
                 "required": ["command"]
             }),
         },
         ToolDefinition {
             name: "batch_actions",
-            description: "Ardışık kesin adımları tek turda sırayla çalıştırır (tap_id, tap_xy, long_press, swipe, type_text, press_key, open_app, wait_ms, run_shell).",
+            description: "Toplu",
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "actions": {
                         "type": "array",
-                        "description": "Sırayla çalıştırılacak aksiyon listesi",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "action": {
-                                    "type": "string",
-                                    "enum": ["tap_id", "tap_xy", "long_press", "swipe", "type_text", "press_key", "open_app", "wait_ms", "run_shell"]
-                                },
-                                "id": { "type": "integer" },
-                                "x": { "type": "integer" },
-                                "y": { "type": "integer" },
-                                "x1": { "type": "integer" },
-                                "y1": { "type": "integer" },
-                                "x2": { "type": "integer" },
-                                "y2": { "type": "integer" },
-                                "ms": { "type": "integer" },
-                                "text": { "type": "string" },
-                                "key": { "type": "string" },
-                                "package_or_name": { "type": "string" },
-                                "command": { "type": "string" }
+                                "action": {"type": "string"},
+                                "id": {"type": "integer"},
+                                "x": {"type": "integer"},
+                                "y": {"type": "integer"},
+                                "ms": {"type": "integer"},
+                                "text": {"type": "string"},
+                                "key": {"type": "string"},
+                                "pkg": {"type": "string"},
+                                "cmd": {"type": "string"}
                             },
                             "required": ["action"]
                         }
@@ -372,34 +339,28 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "wait_ms",
-            description: "Ekran yüklenmesi için bekler (en fazla 5000 ms).",
+            description: "Bekle",
             parameters: json!({
                 "type": "object",
-                "properties": {
-                    "ms": { "type": "integer", "description": "Bekleme süresi (ms, max 5000)" }
-                },
+                "properties": {"ms": {"type": "integer"}},
                 "required": ["ms"]
             }),
         },
         ToolDefinition {
             name: "ask_user",
-            description: "Ödeme, silme, mesaj gönderme gibi kritik onaylar veya belirsizlikler için kullanıcıya yüzen çubukta soru sorar.",
+            description: "Sor",
             parameters: json!({
                 "type": "object",
-                "properties": {
-                    "question": { "type": "string", "description": "Kullanıcıya sorulacak kısa net soru" }
-                },
+                "properties": {"question": {"type": "string"}},
                 "required": ["question"]
             }),
         },
         ToolDefinition {
             name: "finish",
-            description: "Görev tamamlandığında kısa tek satırlık özetle işlemi sonlandırır.",
+            description: "Bitir",
             parameters: json!({
                 "type": "object",
-                "properties": {
-                    "summary": { "type": "string", "description": "Kullanıcıya gösterilecek kısa sonuç özeti" }
-                },
+                "properties": {"summary": {"type": "string"}},
                 "required": ["summary"]
             }),
         },
@@ -410,12 +371,21 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
 mod tests {
     use super::*;
 
+    const V1_TOOL_SCHEMA_BYTES: usize = 4573;
+
     #[test]
-    fn defines_all_14_gemini_compatible_tools() {
+    fn defines_all_14_gemini_compatible_and_compact_tools() {
         let defs = all_tool_definitions();
         assert_eq!(defs.len(), 14);
         let serialized = serde_json::to_string(&defs).unwrap();
         assert!(!serialized.contains("additionalProperties"));
+        // Verify >=50% raw byte reduction vs v1 (4573 bytes -> <=2286 bytes).
+        assert!(
+            serialized.len() * 2 <= V1_TOOL_SCHEMA_BYTES,
+            "tool schemas must be >=50% smaller than v1 ({} bytes), got {} bytes",
+            V1_TOOL_SCHEMA_BYTES,
+            serialized.len()
+        );
         let names: Vec<&str> = defs.iter().map(|d| d.name).collect();
         for expected in [
             "get_ui_tree",

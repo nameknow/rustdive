@@ -7,52 +7,56 @@ use base64::Engine;
 use serde_json::Value;
 
 use crate::bridge::{CancelHandle, DeviceExecutor, StatusCallback};
+use crate::local_engine::LocalDecisionEngine;
 use crate::providers::{ArtifactKind, ImageAttachment, LlmProvider, Message, ToolResultMessage};
+use crate::skills::SkillOutcome;
 use crate::tools::{all_tool_definitions, map_key_to_keycode, parse_action_call, ActionCall, BatchStep};
 use crate::xml_pruner::{compress_screenshot_to_jpeg, prune_xml};
 
 pub const PRUNED_UI_TREE_PLACEHOLDER: &str = "[eski ekran ağacı temizlendi]";
 pub const PRUNED_SCREENSHOT_PLACEHOLDER: &str = "[eski ekran görüntüsü temizlendi]";
-const MAX_SHELL_OUTPUT_CHARS: usize = 4000;
+const MAX_SHELL_OUTPUT_CHARS: usize = 3000;
+const PRUNED_TOOL_SUMMARY_CHARS: usize = 60;
 const LOOP_WARN_THRESHOLD: usize = 3;
 const LOOP_ABORT_THRESHOLD: usize = 5;
 const SCREENSHOT_MAX_DIM: u32 = 720;
 const SCREENSHOT_JPEG_QUALITY: u8 = 60;
 
-const SYSTEM_PROMPT: &str = "\
-Sen RustDive, minimal ve hızlı bir Android ekran kontrol ajanısın.
-Kurallar:
-1. İlk turda ekran görüntüsü veya UI ağacı gelmez; doğrudan open_app veya run_shell ile başlayabiliyorsan başla.
-2. Ekrandaki öğeleri görmen gerektiğinde get_ui_tree() çağır. Yalnızca UI ağacı yetersizse (ikon/harita/görsel/canvas) take_screenshot() kullan.
-3. Ardışık kesin adımları (örn. tap_id + type_text + press_key) tek turda batch_actions ile birleştir.
-4. Ödeme, silme, mesaj gönderme gibi geri döndürülemez eylemlerden önce ask_user(question) ile kullanıcıdan onay al.
-5. Görev bittiğinde finish(summary) ile tek satırlık Türkçe özet döndür. Kısa ve verimli ol.";
+pub const SYSTEM_PROMPT: &str = "\
+RustDive Android ajanı. Kısa ve verimli ol:
+1. Önce open_app veya run_shell (am start, market://, https:// intent) kullan; gerekirse get_ui_tree.
+2. Ardışık kesin adımları batch_actions ile tek turda birleştir.
+3. Ödeme/silme/gönderme öncesi ask_user sor.
+4. Hedef buton (Yükle, Gönder, Kaydet vb.) tıklanıp işlem tamamlanmadan finish çağırma.";
 
-/// Keeps ONLY the single most recent `UiTree` or `Screenshot` artifact in full across the
-/// conversation history. All earlier artifacts are replaced with compact one-line placeholders
-/// and their attached image bytes are dropped.
+/// Aggressively prunes conversation history to keep token usage flat across turns:
+/// 1. Keeps ONLY the single latest `UiTree` or `Screenshot` artifact in full; earlier UI trees
+///    and screenshots become one-line placeholders with attached image bytes dropped.
+/// 2. Compresses ALL intermediate non-artifact tool results older than the last 2 tool turns
+///    into a concise one-line summary.
 pub fn prune_context(messages: &mut [Message]) {
-    let mut latest: Option<(usize, usize)> = None;
+    let mut latest_artifact: Option<(usize, usize)> = None;
+    let mut tool_msg_indices: Vec<usize> = Vec::new();
 
     for (msg_idx, msg) in messages.iter().enumerate() {
         if let Message::ToolResults(results) = msg {
+            tool_msg_indices.push(msg_idx);
             for (part_idx, res) in results.iter().enumerate() {
                 if res.artifact_kind.is_some() {
-                    latest = Some((msg_idx, part_idx));
+                    latest_artifact = Some((msg_idx, part_idx));
                 }
             }
         }
     }
 
-    let Some(keep_pos) = latest else {
-        return;
-    };
+    let total_tool_turns = tool_msg_indices.len();
 
-    for (msg_idx, msg) in messages.iter_mut().enumerate() {
-        if let Message::ToolResults(results) = msg {
+    for (turn_rank, &msg_idx) in tool_msg_indices.iter().enumerate() {
+        let older_than_two_turns = turn_rank + 2 < total_tool_turns;
+        if let Message::ToolResults(results) = &mut messages[msg_idx] {
             for (part_idx, res) in results.iter_mut().enumerate() {
                 if let Some(kind) = res.artifact_kind {
-                    if (msg_idx, part_idx) != keep_pos {
+                    if Some((msg_idx, part_idx)) != latest_artifact {
                         res.output = match kind {
                             ArtifactKind::UiTree => PRUNED_UI_TREE_PLACEHOLDER.to_string(),
                             ArtifactKind::Screenshot => PRUNED_SCREENSHOT_PLACEHOLDER.to_string(),
@@ -60,6 +64,19 @@ pub fn prune_context(messages: &mut [Message]) {
                         res.image = None;
                         res.pruned = true;
                     }
+                } else if older_than_two_turns && !res.pruned {
+                    let first_line = res
+                        .output
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("ok");
+                    let mut chars = first_line.chars();
+                    let head: String = chars.by_ref().take(PRUNED_TOOL_SUMMARY_CHARS).collect();
+                    let ellipsis = if chars.next().is_some() { "…" } else { "" };
+                    res.output = format!("[eski {}: {head}{ellipsis}]", res.name);
+                    res.image = None;
+                    res.pruned = true;
                 }
             }
         }
@@ -95,6 +112,7 @@ pub struct AgentRunner {
     executor: Arc<dyn DeviceExecutor>,
     callback: Arc<dyn StatusCallback>,
     cancel: CancelHandle,
+    local_engine: Arc<LocalDecisionEngine>,
     max_steps: usize,
     current_ui_coords: HashMap<u32, (i32, i32)>,
     last_call_sig: Option<String>,
@@ -109,11 +127,30 @@ impl AgentRunner {
         cancel: CancelHandle,
         max_steps: usize,
     ) -> Self {
+        Self::with_local_engine(
+            provider,
+            executor,
+            callback,
+            cancel,
+            max_steps,
+            LocalDecisionEngine::default_registry(),
+        )
+    }
+
+    pub fn with_local_engine(
+        provider: Box<dyn LlmProvider>,
+        executor: Arc<dyn DeviceExecutor>,
+        callback: Arc<dyn StatusCallback>,
+        cancel: CancelHandle,
+        max_steps: usize,
+        local_engine: LocalDecisionEngine,
+    ) -> Self {
         Self {
             provider,
             executor,
             callback,
             cancel,
+            local_engine: Arc::new(local_engine),
             max_steps: max_steps.clamp(1, 50),
             current_ui_coords: HashMap::new(),
             last_call_sig: None,
@@ -246,10 +283,43 @@ impl AgentRunner {
             Err(_) => "bilinmiyor".to_string(),
         };
 
+        // 0-Token Local Decision Engine: run registered skills BEFORE touching the LLM API.
+        let local_engine = Arc::clone(&self.local_engine);
+        let cmd_for_local = trimmed.to_string();
+        let fg_for_local = foreground.clone();
+        let cb_for_local = Arc::clone(&self.callback);
+        let local_outcome = match self
+            .run_blocking(move |ex| {
+                Ok(local_engine.try_execute(
+                    &cmd_for_local,
+                    &fg_for_local,
+                    ex.as_ref(),
+                    cb_for_local.as_ref(),
+                ))
+            })
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                self.callback.on_error(&e);
+                return Err(e);
+            }
+        };
+
+        let local_hint = match local_outcome {
+            SkillOutcome::Handled(summary) => {
+                self.callback.on_finished(&summary);
+                return Ok(summary);
+            }
+            SkillOutcome::PassToLlm(hint) => hint,
+        };
+
         let tools = all_tool_definitions();
-        let mut messages = vec![Message::UserText(format!(
-            "Komut: {trimmed}\nAktif uygulama: {foreground}"
-        ))];
+        let initial_user_msg = match local_hint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(hint) => format!("Komut: {trimmed}\nAktif uygulama: {foreground}\nİpucu: {hint}"),
+            None => format!("Komut: {trimmed}\nAktif uygulama: {foreground}"),
+        };
+        let mut messages = vec![Message::UserText(initial_user_msg)];
 
         for step in 1..=(self.max_steps as u32) {
             if self.cancel.is_cancelled() {
@@ -604,6 +674,7 @@ impl AgentRunner {
 mod tests {
     use super::*;
     use crate::providers::{LlmResponse, ProviderError, ToolCall};
+    use crate::skills::play_store::PlayStoreSkill;
     use crate::tools::ToolDefinition;
     use async_trait::async_trait;
     use image::{ImageFormat, Rgba, RgbaImage};
@@ -652,6 +723,7 @@ mod tests {
         screenshot_bytes: Mutex<Vec<u8>>,
         fail_tap_at: Mutex<Option<i32>>,
         ask_reply: Mutex<String>,
+        shell_reply: Mutex<String>,
     }
 
     impl DeviceExecutor for MockDevice {
@@ -696,7 +768,8 @@ mod tests {
         }
         fn run_shell(&self, command: &str) -> Result<String, String> {
             self.log.lock().unwrap().push(format!("run_shell:{command}"));
-            Ok("shell-ok".to_string())
+            let reply = self.shell_reply.lock().unwrap().clone();
+            Ok(if reply.is_empty() { "shell-ok".to_string() } else { reply })
         }
         fn ask_user(&self, question: &str) -> Result<String, String> {
             self.log.lock().unwrap().push(format!("ask_user:{question}"));
@@ -728,6 +801,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_decision_engine_solves_commands_with_zero_llm_calls() {
+        let histories = Arc::new(Mutex::new(Vec::new()));
+        let provider = Box::new(MockProvider {
+            model: "deepseek-chat".to_string(),
+            vision: false,
+            responses: Mutex::new(VecDeque::new()), // Empty! Any LLM call would fail!
+            recorded_histories: Arc::clone(&histories),
+        });
+        let device = Arc::new(MockDevice::default());
+        let status = Arc::new(MockStatus::default());
+
+        let mut runner = AgentRunner::new(provider, device.clone(), status.clone(), CancelHandle::new(), 10);
+        let res = runner.run("WhatsApp'ı aç").await.unwrap();
+        assert!(res.contains("açıldı"));
+        assert!(histories.lock().unwrap().is_empty(), "LLM must NOT be called (0 tokens)");
+        assert_eq!(
+            *device.log.lock().unwrap(),
+            vec!["get_foreground_app", "open_app:com.whatsapp"]
+        );
+    }
+
+    #[tokio::test]
+    async fn skill_handoff_passes_hint_into_turn_1_for_llm() {
+        let histories = Arc::new(Mutex::new(Vec::new()));
+        let provider = Box::new(MockProvider {
+            model: "gemini-2.5-flash-lite".to_string(),
+            vision: true,
+            responses: Mutex::new(VecDeque::from([LlmResponse {
+                text: None,
+                reasoning_content: None,
+                tool_calls: vec![ToolCall {
+                    id: "1".into(),
+                    name: "finish".into(),
+                    arguments: json!({"summary": "Doğru uygulama yüklendi."}),
+                    thought_signature: None,
+                }],
+            }])),
+            recorded_histories: Arc::clone(&histories),
+        });
+        let device = Arc::new(MockDevice {
+            xml: Mutex::new(
+                r#"<hierarchy>
+                    <node class="android.widget.Button" text="Yükle" clickable="true" bounds="[100,200][300,300]" />
+                    <node class="android.widget.Button" text="Yükle" clickable="true" bounds="[100,500][300,600]" />
+                </hierarchy>"#
+                    .to_string(),
+            ),
+            ..Default::default()
+        });
+
+        let mut engine = LocalDecisionEngine::empty();
+        engine.register(Box::new(PlayStoreSkill::with_wait(Duration::ZERO)));
+
+        let mut runner = AgentRunner::with_local_engine(
+            provider,
+            device,
+            Arc::new(MockStatus::default()),
+            CancelHandle::new(),
+            5,
+            engine,
+        );
+        let res = runner.run("Satranç oyunu indir").await.unwrap();
+        assert_eq!(res, "Doğru uygulama yüklendi.");
+
+        let h = histories.lock().unwrap();
+        assert_eq!(h.len(), 1);
+        match &h[0][0] {
+            Message::UserText(s) => assert!(s.contains("İpucu: Play Store"), "got: {s}"),
+            _ => panic!("expected UserText with skill hint"),
+        }
+    }
+
+    #[tokio::test]
     async fn zero_waste_turn_1_opens_app_without_xml_or_screenshot() {
         let histories = Arc::new(Mutex::new(Vec::new()));
         let provider = Box::new(MockProvider {
@@ -750,7 +896,7 @@ mod tests {
                     tool_calls: vec![ToolCall {
                         id: "2".into(),
                         name: "finish".into(),
-                        arguments: json!({"summary": "Ayarlar açıldı."}),
+                        arguments: json!({"summary": "Pil kullanımı kontrol edildi."}),
                         thought_signature: None,
                     }],
                 },
@@ -760,9 +906,10 @@ mod tests {
         let device = Arc::new(MockDevice::default());
         let status = Arc::new(MockStatus::default());
 
+        // Compound command naturally passes LocalDecisionEngine to LLM with zero XML/screenshot on Turn 1.
         let mut runner = AgentRunner::new(provider, device.clone(), status.clone(), CancelHandle::new(), 10);
-        let res = runner.run("Ayarları aç").await.unwrap();
-        assert_eq!(res, "Ayarlar açıldı.");
+        let res = runner.run("Ayarları açıp pil kullanımını kontrol et").await.unwrap();
+        assert_eq!(res, "Pil kullanımı kontrol edildi.");
         assert_eq!(
             *device.log.lock().unwrap(),
             vec!["get_foreground_app", "open_app:com.android.settings"]
@@ -772,7 +919,7 @@ mod tests {
         assert_eq!(first_turn.len(), 1);
         match &first_turn[0] {
             Message::UserText(s) => {
-                assert!(s.contains("Komut: Ayarları aç"));
+                assert!(s.contains("Komut: Ayarları açıp pil kullanımını kontrol et"));
                 assert!(s.contains("com.android.launcher3/.Launcher"));
                 assert!(!s.contains("<hierarchy"));
             }
@@ -781,12 +928,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ui_tree_tap_id_and_context_pruning_for_trees_and_screenshots() {
+    async fn ui_tree_tap_id_and_context_pruning_for_trees_screenshots_and_old_tools() {
         let histories = Arc::new(Mutex::new(Vec::new()));
         let provider = Box::new(MockProvider {
             model: "gemini-2.5-flash-lite".to_string(),
             vision: true,
             responses: Mutex::new(VecDeque::from([
+                LlmResponse {
+                    text: None,
+                    reasoning_content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "0".into(),
+                        name: "run_shell".into(),
+                        arguments: json!({"command": "pm list packages"}),
+                        thought_signature: None,
+                    }],
+                },
                 LlmResponse {
                     text: None,
                     reasoning_content: None,
@@ -846,28 +1003,47 @@ mod tests {
                 r#"<hierarchy><node class="android.widget.Button" text="Wi-Fi" clickable="true" bounds="[100,200][300,400]" /></hierarchy>"#.to_string(),
             ),
             screenshot_bytes: Mutex::new(sample_png()),
+            shell_reply: Mutex::new("package:com.a\npackage:com.b\npackage:com.c\n".repeat(40)),
             ..Default::default()
         });
         let status = Arc::new(MockStatus::default());
 
-        let mut runner = AgentRunner::new(provider, device.clone(), status, CancelHandle::new(), 10);
-        assert_eq!(runner.run("Wi-Fi aç").await.unwrap(), "Tamam");
+        let mut runner = AgentRunner::with_local_engine(
+            provider,
+            device.clone(),
+            status,
+            CancelHandle::new(),
+            10,
+            LocalDecisionEngine::empty(),
+        );
+        assert_eq!(runner.run("Ağ ayarlarını incele").await.unwrap(), "Tamam");
 
         // Verify tap_id resolved center (200, 300).
         assert!(device.log.lock().unwrap().contains(&"tap:200,300".to_string()));
 
-        // Inspect history sent on turn 5 (after UI tree #1, screenshot #1, UI tree #2).
+        // Inspect history sent on final turn.
         let final_hist = histories.lock().unwrap().last().unwrap().clone();
+        let mut all_tool_results = Vec::new();
         let mut artifact_outputs = Vec::new();
         for msg in &final_hist {
             if let Message::ToolResults(rs) = msg {
                 for r in rs {
+                    all_tool_results.push(r.clone());
                     if r.artifact_kind.is_some() {
                         artifact_outputs.push((r.output.clone(), r.image.is_some(), r.pruned));
                     }
                 }
             }
         }
+
+        // Turn 0 (run_shell) and Turn 2 (tap_id) are >2 turns old -> compressed to single line!
+        assert!(all_tool_results[0].pruned);
+        assert!(all_tool_results[0].output.starts_with("[eski run_shell:"));
+        assert!(!all_tool_results[0].output.contains('\n'));
+        assert!(all_tool_results[2].pruned);
+        assert!(all_tool_results[2].output.starts_with("[eski tap_id:"));
+
+        // Earlier UI tree and screenshot are pruned; latest UI tree remains full.
         assert_eq!(artifact_outputs.len(), 3);
         assert_eq!(artifact_outputs[0], (PRUNED_UI_TREE_PLACEHOLDER.to_string(), false, true));
         assert_eq!(artifact_outputs[1], (PRUNED_SCREENSHOT_PLACEHOLDER.to_string(), false, true));
@@ -907,7 +1083,7 @@ mod tests {
         });
         let device = Arc::new(MockDevice::default());
         let mut runner = AgentRunner::new(provider, device.clone(), Arc::new(MockStatus::default()), CancelHandle::new(), 5);
-        assert_eq!(runner.run("Ekran görüntüsü al").await.unwrap(), "Bitti");
+        assert_eq!(runner.run("Haritadaki simgeyi incele").await.unwrap(), "Bitti");
 
         assert!(!device.log.lock().unwrap().contains(&"take_screenshot_png".to_string()));
         let hist2 = &histories.lock().unwrap()[1];
@@ -1003,7 +1179,6 @@ mod tests {
 
     #[tokio::test]
     async fn max_steps_and_ask_user_and_cancel_during_wait() {
-        // Test ask_user round-trip
         let histories = Arc::new(Mutex::new(Vec::new()));
         let provider = Box::new(MockProvider {
             model: "gemini-2.5-flash-lite".to_string(),
@@ -1043,7 +1218,6 @@ mod tests {
             _ => panic!("expected ask_user result"),
         }
 
-        // Test immediate cancel during wait_ms
         let cancel = CancelHandle::new();
         let cancel_trigger = cancel.clone();
         let wait_provider = Box::new(MockProvider {
@@ -1070,5 +1244,15 @@ mod tests {
         let err = wait_runner.run("Bekle").await.unwrap_err();
         assert!(err.contains("durduruldu"));
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn system_prompt_is_concise_and_enforces_finish_guard() {
+        assert!(SYSTEM_PROMPT.len() < 400, "prompt too long: {} bytes", SYSTEM_PROMPT.len());
+        assert!(SYSTEM_PROMPT.contains("open_app"));
+        assert!(SYSTEM_PROMPT.contains("run_shell"));
+        assert!(SYSTEM_PROMPT.contains("market://"));
+        assert!(SYSTEM_PROMPT.contains("batch_actions"));
+        assert!(SYSTEM_PROMPT.contains("finish"));
     }
 }
