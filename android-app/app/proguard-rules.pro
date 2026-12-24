@@ -1,0 +1,5 @@
+-keep class com.rustdive.app.ShizukuShellService { *; }
+-keep class com.rustdive.app.IShizukuShellService$Stub { *; }
+-keep class com.rustdive.app.RustBridge { *; }
+-keep interface com.rustdive.app.RustBridge$DeviceExecutorCallback { *; }
+-keep interface com.rustdive.app.RustBridge$AgentStatusCallback { *; }

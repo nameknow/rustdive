@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RustDive</string>
+    <string name="overlay_channel_name">RustDive Yüzen Çubuk</string>
+    <string name="overlay_notification_title">RustDive hazır</string>
+    <string name="overlay_notification_text">Yalnızca komut verdiğinizde çalışır.</string>
+</resources>
