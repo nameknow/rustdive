@@ -2,6 +2,7 @@ pub mod agent;
 pub mod bridge;
 pub mod config;
 pub mod local_engine;
+pub mod loop_detector;
 pub mod providers;
 pub mod skills;
 pub mod tools;
@@ -451,8 +452,14 @@ pub extern "system" fn Java_com_rustdive_app_RustBridge_nativeRunAgent(
 
     let max_steps = cfg.normalized_max_steps();
     let installed_apps = cfg.installed_apps.clone();
+    let stockfish_path = cfg.stockfish_path.clone();
+    let data_dir = cfg.data_dir.clone();
     let (result, metrics) = runtime().block_on(async move {
-        let engine = LocalDecisionEngine::with_installed_apps(installed_apps);
+        let engine = LocalDecisionEngine::with_runtime_paths(
+            installed_apps,
+            stockfish_path,
+            data_dir,
+        );
         let mut runner =
             AgentRunner::with_local_engine(provider, executor, callback, cancel, max_steps, engine);
         let res = runner.run(&cmd_str).await;

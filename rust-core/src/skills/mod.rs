@@ -2,7 +2,11 @@ pub mod app_control;
 pub mod chess;
 pub mod direct_tap;
 pub mod play_store;
+pub mod routines;
+pub mod stockfish_uci;
 pub mod system_control;
+pub mod universal_intent;
+pub mod workflow_cache;
 
 use std::time::{Duration, Instant};
 
@@ -591,4 +595,78 @@ pub fn resolve_app_package(raw_name: &str, installed_apps: &[(String, String)]) 
         return Some(pkg.to_string());
     }
     resolve_known_package(raw_name).map(ToString::to_string)
+}
+
+/// Turkish/ASCII folding normalizer for Layer 1–3 skills (`universal_intent`, `workflow_cache`, `routines`).
+pub fn normalize_tr(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            'İ' | 'I' | 'ı' => out.push('i'),
+            'ç' | 'Ç' => out.push('c'),
+            'ğ' | 'Ğ' => out.push('g'),
+            'ö' | 'Ö' => out.push('o'),
+            'ş' | 'Ş' => out.push('s'),
+            'ü' | 'Ü' => out.push('u'),
+            '’' | '‘' | '`' => out.push('\''),
+            c => {
+                for lc in c.to_lowercase() {
+                    if lc != '\u{0307}' {
+                        out.push(lc);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn tokenize_tr(input: &str) -> Vec<String> {
+    let norm = normalize_tr(input);
+    norm.split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|t| !t.is_empty())
+        .map(|t| match t.split_once('\'') {
+            Some((stem, _)) if !stem.is_empty() => stem.to_string(),
+            _ => t.to_string(),
+        })
+        .collect()
+}
+
+pub fn shell_single_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+pub fn url_encode(input: &str) -> String {
+    percent_encode_query(input)
+}
+
+pub fn escape_android_input_text(text: &str) -> String {
+    shell_single_quote(&text.replace(' ', "%s"))
+}
+
+pub fn is_valid_package_name(pkg: &str) -> bool {
+    if pkg.is_empty() || pkg.len() > 255 || !pkg.contains('.') {
+        return false;
+    }
+    pkg.split('.').all(|seg| {
+        !seg.is_empty()
+            && seg
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_alphabetic() || c == '_')
+                .unwrap_or(false)
+            && seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
 }

@@ -5,7 +5,11 @@ use crate::skills::app_control::AppControlSkill;
 use crate::skills::chess::ChessSkill;
 use crate::skills::direct_tap::DirectTapSkill;
 use crate::skills::play_store::PlayStoreSkill;
+use crate::skills::routines::RoutinesSkill;
+use crate::skills::stockfish_uci::StockfishChessSkill;
 use crate::skills::system_control::SystemControlSkill;
+use crate::skills::universal_intent::UniversalIntentSkill;
+use crate::skills::workflow_cache::WorkflowCacheSkill;
 use crate::skills::{
     sleep_cancellable_blocking, turkish_lower, wait_until_ui_stable_with_interval, Skill,
     SkillContext, SkillOutcome, UI_STABLE_POLL_INTERVAL_MS,
@@ -166,11 +170,21 @@ impl LocalDecisionEngine {
 
     /// Creates the default production skill registry ordered by specificity.
     pub fn default_registry() -> Self {
-        Self::with_installed_apps(Vec::new())
+        Self::with_runtime_paths(Vec::new(), None, None)
     }
 
     /// Creates the default production registry seeded with the device's launcher app list.
     pub fn with_installed_apps(installed_apps: Vec<(String, String)>) -> Self {
+        Self::with_runtime_paths(installed_apps, None, None)
+    }
+
+    /// Creates the full v0.5.0 production skill registry with optional Stockfish 19 binary path
+    /// and local app data directory (for `routines.json` and `workflow_cache.json`).
+    pub fn with_runtime_paths(
+        installed_apps: Vec<(String, String)>,
+        stockfish_path: Option<String>,
+        data_dir: Option<String>,
+    ) -> Self {
         let apps = Arc::new(installed_apps);
         let mut engine = Self {
             skills: Vec::new(),
@@ -178,8 +192,17 @@ impl LocalDecisionEngine {
             step_wait_ms: DEFAULT_STEP_WAIT_MS,
             step_poll_ms: UI_STABLE_POLL_INTERVAL_MS,
         };
+        engine.register(Box::new(RoutinesSkill::from_data_dir(data_dir.as_deref())));
+        engine.register(Box::new(WorkflowCacheSkill::from_data_dir(
+            data_dir.as_deref(),
+            0.72,
+        )));
+        if let Some(sf_path) = stockfish_path.filter(|p| !p.trim().is_empty()) {
+            engine.register(Box::new(StockfishChessSkill::new(sf_path)));
+        }
         engine.register(Box::new(ChessSkill::new()));
         engine.register(Box::new(PlayStoreSkill::new()));
+        engine.register(Box::new(UniversalIntentSkill::new()));
         engine.register(Box::new(SystemControlSkill));
         engine.register(Box::new(AppControlSkill::with_installed_apps(apps)));
         engine.register(Box::new(DirectTapSkill));
@@ -306,7 +329,14 @@ impl LocalDecisionEngine {
                             let next_needs_ui = self
                                 .find_matching_skill(&clauses[idx + 1], &current_fg)
                                 .map(|ns| {
-                                    matches!(ns.name(), "direct_tap" | "play_store" | "chess")
+                                    matches!(
+                                        ns.name(),
+                                        "direct_tap"
+                                            | "play_store"
+                                            | "chess"
+                                            | "stockfish_chess"
+                                            | "workflow_cache"
+                                    )
                                 })
                                 .unwrap_or(false);
                             if next_needs_ui {
@@ -446,6 +476,7 @@ mod tests {
             step_poll_ms: 0,
         };
         engine.register(Box::new(PlayStoreSkill::with_wait(Duration::ZERO)));
+        engine.register(Box::new(UniversalIntentSkill::new()));
         engine.register(Box::new(SystemControlSkill));
         engine.register(Box::new(AppControlSkill::with_installed_apps(apps_arc)));
         engine.register(Box::new(DirectTapSkill));

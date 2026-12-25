@@ -1,6 +1,6 @@
 [package]
 name = "rustdive-core"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Minimal Rust core for RustDive Android AI screen agent"
 

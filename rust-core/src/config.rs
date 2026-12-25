@@ -35,6 +35,10 @@ pub struct ProviderConfig {
     pub base_url: Option<String>,
     #[serde(default)]
     pub installed_apps: Vec<(String, String)>,
+    #[serde(default)]
+    pub stockfish_path: Option<String>,
+    #[serde(default)]
+    pub data_dir: Option<String>,
 }
 
 impl ProviderConfig {
@@ -46,6 +50,8 @@ impl ProviderConfig {
             max_steps: DEFAULT_MAX_STEPS,
             base_url: None,
             installed_apps: Vec::new(),
+            stockfish_path: None,
+            data_dir: None,
         }
     }
 
@@ -134,18 +140,30 @@ mod tests {
         let bare = r#"{"provider":"gemini","api_key":"k","model_id":"gemini-2.5-flash-lite"}"#;
         let cfg_bare: ProviderConfig = serde_json::from_str(bare).unwrap();
         assert!(cfg_bare.installed_apps.is_empty());
+        assert!(cfg_bare.stockfish_path.is_none());
+        assert!(cfg_bare.data_dir.is_none());
 
         let with_apps = r#"{
             "provider":"gemini",
             "api_key":"k",
             "model_id":"gemini-2.5-flash-lite",
-            "installed_apps":[["Garanti BBVA","com.garanti.cepsubes"],["e-Devlet","tr.gov.turkiye.edevlet.kapisi"]]
+            "installed_apps":[["Garanti BBVA","com.garanti.cepsubes"],["e-Devlet","tr.gov.turkiye.edevlet.kapisi"]],
+            "stockfish_path":"/data/app/lib/arm64/libstockfish.so",
+            "data_dir":"/data/user/0/com.rustdive.app/files"
         }"#;
         let cfg_apps: ProviderConfig = serde_json::from_str(with_apps).unwrap();
         assert_eq!(cfg_apps.installed_apps.len(), 2);
         assert_eq!(
             cfg_apps.installed_apps[0],
             ("Garanti BBVA".to_string(), "com.garanti.cepsubes".to_string())
+        );
+        assert_eq!(
+            cfg_apps.stockfish_path.as_deref(),
+            Some("/data/app/lib/arm64/libstockfish.so")
+        );
+        assert_eq!(
+            cfg_apps.data_dir.as_deref(),
+            Some("/data/user/0/com.rustdive.app/files")
         );
     }
 }
