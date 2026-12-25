@@ -11,7 +11,7 @@ use crate::local_engine::LocalDecisionEngine;
 use crate::providers::{ArtifactKind, ImageAttachment, LlmProvider, Message, ToolResultMessage};
 use crate::skills::SkillOutcome;
 use crate::tools::{all_tool_definitions, map_key_to_keycode, parse_action_call, ActionCall, BatchStep};
-use crate::xml_pruner::{compress_screenshot_to_jpeg, prune_xml};
+use crate::xml_pruner::{compress_screenshot_to_jpeg, compute_ui_diff, prune_xml, PrunedUiTree};
 
 pub const PRUNED_UI_TREE_PLACEHOLDER: &str = "[eski ekran ağacı temizlendi]";
 pub const PRUNED_SCREENSHOT_PLACEHOLDER: &str = "[eski ekran görüntüsü temizlendi]";
@@ -26,28 +26,48 @@ pub const SYSTEM_PROMPT: &str = "\
 RustDive Android ajanı. Kısa ve verimli ol:
 1. Önce open_app veya run_shell (am start, market://, https:// intent) kullan; gerekirse get_ui_tree.
 2. Ardışık kesin adımları batch_actions ile tek turda birleştir.
-3. Ödeme/silme/gönderme öncesi ask_user sor.
-4. Hedef buton (Yükle, Gönder, Kaydet vb.) tıklanıp işlem tamamlanmadan finish çağırma.";
+3. Web sitesi içeriği, liste, popüler/en iyi arama veya genel bilgi sorulduğunda ekranda onlarca kez gezinme; önce adres çubuğundaki URL için web_fetch veya web_search (site:alanadi ...) kullan, 1-3 adımda bitir.
+4. Ödeme/silme/gönderme öncesi ask_user sor.
+5. Hedef buton (Yükle, Gönder, Kaydet vb.) tıklanıp işlem tamamlanmadan finish çağırma.";
 
 /// Aggressively prunes conversation history to keep token usage flat across turns:
-/// 1. Keeps ONLY the single latest `UiTree` or `Screenshot` artifact in full; earlier UI trees
-///    and screenshots become one-line placeholders with attached image bytes dropped.
+/// 1. Keeps the single latest `UiTree` or `Screenshot` artifact in full, PLUS the single latest
+///    `UiTreeDiff` when it occurred after the latest `UiTree` with no newer `Screenshot`.
+///    Earlier artifacts become one-line placeholders with attached image bytes dropped.
 /// 2. Compresses ALL intermediate non-artifact tool results older than the last 2 tool turns
 ///    into a concise one-line summary.
 pub fn prune_context(messages: &mut [Message]) {
-    let mut latest_artifact: Option<(usize, usize)> = None;
+    let mut latest_primary_artifact: Option<(usize, usize, ArtifactKind)> = None;
+    let mut latest_diff: Option<(usize, usize)> = None;
     let mut tool_msg_indices: Vec<usize> = Vec::new();
 
     for (msg_idx, msg) in messages.iter().enumerate() {
         if let Message::ToolResults(results) = msg {
             tool_msg_indices.push(msg_idx);
             for (part_idx, res) in results.iter().enumerate() {
-                if res.artifact_kind.is_some() {
-                    latest_artifact = Some((msg_idx, part_idx));
+                match res.artifact_kind {
+                    Some(kind @ (ArtifactKind::UiTree | ArtifactKind::Screenshot)) => {
+                        latest_primary_artifact = Some((msg_idx, part_idx, kind));
+                    }
+                    Some(ArtifactKind::UiTreeDiff) => {
+                        latest_diff = Some((msg_idx, part_idx));
+                    }
+                    None => {}
                 }
             }
         }
     }
+
+    let keep_diff = match (latest_primary_artifact, latest_diff) {
+        (Some((p_msg, p_part, ArtifactKind::UiTree)), Some((d_msg, d_part)))
+            if (d_msg, d_part) > (p_msg, p_part) =>
+        {
+            Some((d_msg, d_part))
+        }
+        (None, Some(d)) => Some(d),
+        _ => None,
+    };
+    let keep_primary = latest_primary_artifact.map(|(m, p, _)| (m, p));
 
     let total_tool_turns = tool_msg_indices.len();
 
@@ -55,10 +75,13 @@ pub fn prune_context(messages: &mut [Message]) {
         let older_than_two_turns = turn_rank + 2 < total_tool_turns;
         if let Message::ToolResults(results) = &mut messages[msg_idx] {
             for (part_idx, res) in results.iter_mut().enumerate() {
+                let pos = Some((msg_idx, part_idx));
                 if let Some(kind) = res.artifact_kind {
-                    if Some((msg_idx, part_idx)) != latest_artifact {
+                    if pos != keep_primary && pos != keep_diff {
                         res.output = match kind {
-                            ArtifactKind::UiTree => PRUNED_UI_TREE_PLACEHOLDER.to_string(),
+                            ArtifactKind::UiTree | ArtifactKind::UiTreeDiff => {
+                                PRUNED_UI_TREE_PLACEHOLDER.to_string()
+                            }
                             ArtifactKind::Screenshot => PRUNED_SCREENSHOT_PLACEHOLDER.to_string(),
                         };
                         res.image = None;
@@ -115,6 +138,7 @@ pub struct AgentRunner {
     local_engine: Arc<LocalDecisionEngine>,
     max_steps: usize,
     current_ui_coords: HashMap<u32, (i32, i32)>,
+    last_full_ui_tree: Option<PrunedUiTree>,
     last_call_sig: Option<String>,
     repeat_count: usize,
     metrics: RunMetrics,
@@ -152,8 +176,9 @@ impl AgentRunner {
             callback,
             cancel,
             local_engine: Arc::new(local_engine),
-            max_steps: max_steps.clamp(1, 50),
+            max_steps: max_steps.clamp(crate::config::MIN_MAX_STEPS, crate::config::MAX_MAX_STEPS),
             current_ui_coords: HashMap::new(),
+            last_full_ui_tree: None,
             last_call_sig: None,
             repeat_count: 0,
             metrics: RunMetrics::default(),
@@ -445,9 +470,20 @@ impl AgentRunner {
                         match self.run_blocking(|ex| ex.dump_ui_xml()).await {
                             Ok(raw_xml) => match prune_xml(&raw_xml) {
                                 Ok(pruned) => {
-                                    self.current_ui_coords = pruned.coords;
-                                    artifact_kind = Some(ArtifactKind::UiTree);
-                                    pruned.text
+                                    self.current_ui_coords = pruned.coords.clone();
+                                    if let Some(diff) = self
+                                        .last_full_ui_tree
+                                        .as_ref()
+                                        .and_then(|prev| compute_ui_diff(prev, &pruned))
+                                    {
+                                        artifact_kind = Some(ArtifactKind::UiTreeDiff);
+                                        diff
+                                    } else {
+                                        let full_text = pruned.text.clone();
+                                        self.last_full_ui_tree = Some(pruned);
+                                        artifact_kind = Some(ArtifactKind::UiTree);
+                                        full_text
+                                    }
                                 }
                                 Err(e) => format!("Hata: {e}"),
                             },
@@ -480,6 +516,7 @@ impl AgentRunner {
                                                 mime_type: "image/jpeg".to_string(),
                                                 data_base64: encoded,
                                             });
+                                            self.last_full_ui_tree = None;
                                             artifact_kind = Some(ArtifactKind::Screenshot);
                                             format!(
                                                 "Ekran görüntüsü alındı ({w}x{h}, JPEG q={SCREENSHOT_JPEG_QUALITY})."
@@ -685,6 +722,32 @@ impl AgentRunner {
                         {
                             Ok(out) => out,
                             Err(e) => format!("Hata: {e}"),
+                        }
+                    }
+                    ActionCall::WebSearch { query } => {
+                        self.callback.on_status(step, "web", "Web'de aranıyor...");
+                        tokio::select! {
+                            _ = self.cancel.cancelled() => {
+                                let err = "İşlem kullanıcı tarafından durduruldu.".to_string();
+                                self.callback.on_error(&err);
+                                return Err(err);
+                            }
+                            res = crate::web_tools::web_search(&query) => {
+                                res.unwrap_or_else(|e| format!("Hata: {e}"))
+                            }
+                        }
+                    }
+                    ActionCall::WebFetch { url } => {
+                        self.callback.on_status(step, "web", "Web sayfası okunuyor...");
+                        tokio::select! {
+                            _ = self.cancel.cancelled() => {
+                                let err = "İşlem kullanıcı tarafından durduruldu.".to_string();
+                                self.callback.on_error(&err);
+                                return Err(err);
+                            }
+                            res = crate::web_tools::web_fetch(&url) => {
+                                res.unwrap_or_else(|e| format!("Hata: {e}"))
+                            }
                         }
                     }
                 };
@@ -1369,12 +1432,169 @@ mod tests {
 
     #[test]
     fn system_prompt_is_concise_and_enforces_finish_guard() {
-        assert!(SYSTEM_PROMPT.len() < 400, "prompt too long: {} bytes", SYSTEM_PROMPT.len());
+        assert!(SYSTEM_PROMPT.len() < 700, "prompt too long: {} bytes", SYSTEM_PROMPT.len());
         assert!(SYSTEM_PROMPT.contains("open_app"));
         assert!(SYSTEM_PROMPT.contains("run_shell"));
         assert!(SYSTEM_PROMPT.contains("market://"));
         assert!(SYSTEM_PROMPT.contains("batch_actions"));
+        assert!(SYSTEM_PROMPT.contains("web_fetch"));
+        assert!(SYSTEM_PROMPT.contains("web_search"));
         assert!(SYSTEM_PROMPT.contains("finish"));
+    }
+
+    #[tokio::test]
+    async fn agent_emits_xml_diff_keeps_coords_and_blocks_private_web_fetch() {
+        let xml_v1 = r#"<hierarchy>
+            <node package="com.example.shop" class="android.widget.Button" text="Ana Sayfa" clickable="true" bounds="[0,100][200,150]" />
+            <node package="com.example.shop" class="android.widget.Button" text="Kategoriler" clickable="true" bounds="[0,200][200,250]" />
+            <node package="com.example.shop" class="android.widget.Button" text="Sepetim" clickable="true" bounds="[0,300][200,350]" />
+            <node package="com.example.shop" class="android.widget.Button" text="Hesabım" clickable="true" bounds="[0,400][200,450]" />
+            <node package="com.example.shop" class="android.widget.Button" text="Eski Ürün" clickable="true" bounds="[0,500][200,550]" />
+        </hierarchy>"#;
+        let xml_v2 = r#"<hierarchy>
+            <node package="com.example.shop" class="android.widget.Button" text="Ana Sayfa" clickable="true" bounds="[0,100][200,150]" />
+            <node package="com.example.shop" class="android.widget.Button" text="Kategoriler" clickable="true" bounds="[0,200][200,250]" />
+            <node package="com.example.shop" class="android.widget.Button" text="Sepetim" clickable="true" bounds="[0,300][200,350]" />
+            <node package="com.example.shop" class="android.widget.Button" text="Hesabım" clickable="true" bounds="[0,400][200,450]" />
+            <node package="com.example.shop" class="android.widget.Button" text="Yeni Ürün" clickable="true" bounds="[0,500][200,600]" />
+        </hierarchy>"#;
+
+        struct FlippingXmlDevice {
+            reads: Mutex<usize>,
+            xml_v1: String,
+            xml_v2: String,
+            taps: Mutex<Vec<(i32, i32)>>,
+        }
+        impl DeviceExecutor for FlippingXmlDevice {
+            fn get_foreground_app(&self) -> Result<String, String> {
+                Ok("com.example.shop/.Main".to_string())
+            }
+            fn dump_ui_xml(&self) -> Result<String, String> {
+                let mut r = self.reads.lock().unwrap();
+                *r += 1;
+                Ok(if *r == 1 { self.xml_v1.clone() } else { self.xml_v2.clone() })
+            }
+            fn take_screenshot_png(&self) -> Result<Vec<u8>, String> { Ok(vec![]) }
+            fn tap(&self, x: i32, y: i32) -> Result<String, String> {
+                self.taps.lock().unwrap().push((x, y));
+                Ok("ok".to_string())
+            }
+            fn long_press(&self, _x: i32, _y: i32, _ms: u32) -> Result<String, String> { Ok("ok".to_string()) }
+            fn swipe(&self, _x1: i32, _y1: i32, _x2: i32, _y2: i32, _ms: u32) -> Result<String, String> { Ok("ok".to_string()) }
+            fn type_text(&self, _text: &str) -> Result<String, String> { Ok("ok".to_string()) }
+            fn press_key(&self, _keycode: i32) -> Result<String, String> { Ok("ok".to_string()) }
+            fn open_app(&self, _p: &str) -> Result<String, String> { Ok("ok".to_string()) }
+            fn run_shell(&self, _c: &str) -> Result<String, String> { Ok("ok".to_string()) }
+            fn ask_user(&self, _q: &str) -> Result<String, String> { Ok("ok".to_string()) }
+        }
+
+        let histories = Arc::new(Mutex::new(Vec::new()));
+        let provider = Box::new(MockProvider::new(
+            "gemini-2.5-flash-lite",
+            true,
+            VecDeque::from([
+                LlmResponse {
+                    text: None,
+                    reasoning_content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "1".into(),
+                        name: "get_ui_tree".into(),
+                        arguments: json!({}),
+                        thought_signature: None,
+                    }],
+                    usage: TokenUsage::default(),
+                },
+                LlmResponse {
+                    text: None,
+                    reasoning_content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "2".into(),
+                        name: "get_ui_tree".into(),
+                        arguments: json!({}),
+                        thought_signature: None,
+                    }],
+                    usage: TokenUsage::default(),
+                },
+                LlmResponse {
+                    text: None,
+                    reasoning_content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "3".into(),
+                        name: "tap_id".into(),
+                        arguments: json!({"id": 5}),
+                        thought_signature: None,
+                    }],
+                    usage: TokenUsage::default(),
+                },
+                LlmResponse {
+                    text: None,
+                    reasoning_content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "4".into(),
+                        name: "web_fetch".into(),
+                        arguments: json!({"url": "http://127.0.0.1:8080/secret"}),
+                        thought_signature: None,
+                    }],
+                    usage: TokenUsage::default(),
+                },
+                LlmResponse {
+                    text: None,
+                    reasoning_content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "5".into(),
+                        name: "finish".into(),
+                        arguments: json!({"summary": "Tamam"}),
+                        thought_signature: None,
+                    }],
+                    usage: TokenUsage::default(),
+                },
+            ]),
+            Arc::clone(&histories),
+        ));
+        let dev = Arc::new(FlippingXmlDevice {
+            reads: Mutex::new(0),
+            xml_v1: xml_v1.to_string(),
+            xml_v2: xml_v2.to_string(),
+            taps: Mutex::new(Vec::new()),
+        });
+        let mut runner = AgentRunner::with_local_engine(
+            provider,
+            dev.clone(),
+            Arc::new(MockStatus::default()),
+            CancelHandle::new(),
+            10,
+            LocalDecisionEngine::empty(),
+        );
+        assert_eq!(runner.run("Ürünü kontrol et").await.unwrap(), "Tamam");
+
+        // Second get_ui_tree must keep full coords of xml_v2 ([5] center = 100, 550)
+        assert_eq!(*dev.taps.lock().unwrap(), vec![(100, 550)]);
+
+        let h = histories.lock().unwrap();
+        // Turn 3 (index 2) saw the full base UI tree AND the latest diff
+        let turn3 = &h[2];
+        let tool_outputs_t3: Vec<String> = turn3
+            .iter()
+            .filter_map(|m| match m {
+                Message::ToolResults(rs) => Some(rs[0].output.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(tool_outputs_t3[0].contains("Ana Sayfa"), "base tree should remain while diff is active: {tool_outputs_t3:?}");
+        assert!(tool_outputs_t3[1].starts_with("DEĞİŞİKLİK:\n"), "expected diff on second get_ui_tree: {tool_outputs_t3:?}");
+        assert!(tool_outputs_t3[1].contains("Yeni Ürün"));
+
+        // Turn 5 (index 4) saw web_fetch reject localhost
+        let final_turn = h.last().unwrap();
+        let web_out = final_turn
+            .iter()
+            .filter_map(|m| match m {
+                Message::ToolResults(rs) if rs[0].name == "web_fetch" => Some(rs[0].output.clone()),
+                _ => None,
+            })
+            .next()
+            .unwrap();
+        assert!(web_out.contains("Hata:") && web_out.contains("reddedildi"), "got: {web_out}");
     }
 
     #[tokio::test]

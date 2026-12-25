@@ -35,6 +35,7 @@ pub struct PrunedUiTree {
     pub coords: HashMap<u32, (i32, i32)>,
     pub elements: Vec<PrunedElement>,
     pub element_count: usize,
+    pub primary_package: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -415,6 +416,15 @@ pub fn prune_xml(raw_xml: &str) -> Result<PrunedUiTree, String> {
         }
     }
 
+    let mut pkg_counts: HashMap<String, usize> = HashMap::new();
+    for root in &roots {
+        collect_package_counts(root, &mut pkg_counts);
+    }
+    let primary_package = pkg_counts
+        .into_iter()
+        .max_by(|(p1, c1), (p2, c2)| c1.cmp(c2).then_with(|| p2.cmp(p1)))
+        .map(|(pkg, _)| pkg);
+
     let mut collected = Vec::new();
     let mut seen = Vec::new();
     for root in &roots {
@@ -453,16 +463,7 @@ pub fn prune_xml(raw_xml: &str) -> Result<PrunedUiTree, String> {
 
     for el in &elements {
         coords.insert(el.id, el.center);
-        let escaped_label = el.label.replace('"', "\\\"");
-        if el.flags.is_empty() {
-            lines.push(format!("[{}] \"{escaped_label}\"", el.id));
-        } else {
-            lines.push(format!(
-                "[{}] \"{escaped_label}\" ({})",
-                el.id,
-                el.flags.join(", ")
-            ));
-        }
+        lines.push(format_element_line(el));
     }
 
     if dropped > 0 {
@@ -481,7 +482,136 @@ pub fn prune_xml(raw_xml: &str) -> Result<PrunedUiTree, String> {
         coords,
         elements,
         element_count,
+        primary_package,
     })
+}
+
+fn collect_package_counts(node: &RawNode, counts: &mut HashMap<String, usize>) {
+    if !node.visible || node.package == OWN_PACKAGE_NAME {
+        return;
+    }
+    let pkg = node.package.trim();
+    if !pkg.is_empty() {
+        *counts.entry(pkg.to_string()).or_insert(0) += 1;
+    }
+    for child in &node.children {
+        collect_package_counts(child, counts);
+    }
+}
+
+pub fn element_signature(el: &PrunedElement) -> String {
+    let escaped_label = el.label.replace('"', "\\\"");
+    if el.flags.is_empty() {
+        format!("\"{escaped_label}\"")
+    } else {
+        format!("\"{escaped_label}\" ({})", el.flags.join(", "))
+    }
+}
+
+pub fn format_element_line(el: &PrunedElement) -> String {
+    format!("[{}] {}", el.id, element_signature(el))
+}
+
+/// Computes a compact UI tree diff when `prev` and `curr` belong to the same app and share
+/// strictly more than 50% of their elements. Returns `None` if a full tree should be sent instead.
+pub fn compute_ui_diff(prev: &PrunedUiTree, curr: &PrunedUiTree) -> Option<String> {
+    let same_app = match (&prev.primary_package, &curr.primary_package) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    };
+    compute_ui_diff_for_app(prev, curr, same_app)
+}
+
+pub fn compute_ui_diff_for_app(
+    prev: &PrunedUiTree,
+    curr: &PrunedUiTree,
+    same_app: bool,
+) -> Option<String> {
+    if !same_app || prev.elements.len() < 4 || curr.elements.len() < 4 {
+        return None;
+    }
+
+    let mut prev_by_sig: HashMap<String, Vec<&PrunedElement>> = HashMap::new();
+    for el in &prev.elements {
+        prev_by_sig.entry(element_signature(el)).or_default().push(el);
+    }
+
+    let mut seen_counts: HashMap<String, usize> = HashMap::new();
+    let mut common_count = 0usize;
+    let mut added: Vec<&PrunedElement> = Vec::new();
+    let mut shifted_interactive: Vec<&PrunedElement> = Vec::new();
+
+    for el in &curr.elements {
+        let sig = element_signature(el);
+        let occ = seen_counts.entry(sig.clone()).or_insert(0);
+        if let Some(prev_list) = prev_by_sig.get(&sig) {
+            if let Some(prev_el) = prev_list.get(*occ) {
+                common_count += 1;
+                if el.is_interactive() && prev_el.id != el.id {
+                    shifted_interactive.push(el);
+                }
+                *occ += 1;
+                continue;
+            }
+        }
+        *occ += 1;
+        added.push(el);
+    }
+
+    let max_len = prev.elements.len().max(curr.elements.len());
+    if common_count * 2 <= max_len {
+        return None;
+    }
+
+    let mut removed: Vec<&PrunedElement> = Vec::new();
+    let mut prev_seen: HashMap<String, usize> = HashMap::new();
+    for el in &prev.elements {
+        let sig = element_signature(el);
+        let occ = prev_seen.entry(sig.clone()).or_insert(0);
+        let curr_count = seen_counts.get(&sig).copied().unwrap_or(0);
+        if *occ >= curr_count {
+            removed.push(el);
+        }
+        *occ += 1;
+    }
+
+    let diff = if added.is_empty() && removed.is_empty() && shifted_interactive.is_empty() {
+        "DEĞİŞİKLİK:\n(ekran değişmedi; tüm öğeler ve ID'ler aynı)".to_string()
+    } else {
+        let mut lines = vec!["DEĞİŞİKLİK:".to_string()];
+        for el in &added {
+            lines.push(format!("+ {}", format_element_line(el)));
+        }
+        const MAX_REMOVED_LINES: usize = 20;
+        for el in removed.iter().take(MAX_REMOVED_LINES) {
+            let escaped = el.label.replace('"', "\\\"");
+            lines.push(format!("- \"{escaped}\""));
+        }
+        if removed.len() > MAX_REMOVED_LINES {
+            lines.push(format!("... (+{} kaldırılan öğe daha)", removed.len() - MAX_REMOVED_LINES));
+        }
+        for el in &shifted_interactive {
+            lines.push(format!("~ {}", format_element_line(el)));
+        }
+        let new_clickable: Vec<String> = added
+            .iter()
+            .filter(|el| el.is_interactive())
+            .take(15)
+            .map(|el| {
+                let escaped = el.label.replace('"', "\\\"");
+                format!("[{}] \"{escaped}\"", el.id)
+            })
+            .collect();
+        if !new_clickable.is_empty() {
+            lines.push(format!("Yeni tıklanabilir ID'ler: {}", new_clickable.join(", ")));
+        }
+        lines.join("\n")
+    };
+
+    if diff.len() >= curr.text.len() {
+        return None;
+    }
+    Some(diff)
 }
 
 /// Decodes a screenshot (PNG/JPEG), scales it so its longest edge is at most `max_dim`,
@@ -665,5 +795,88 @@ mod tests {
         assert_eq!(w, 405);
         assert!(jpeg.starts_with(&[0xFF, 0xD8, 0xFF]), "expected JPEG SOI header");
         assert!(jpeg.len() < png_bytes.len());
+    }
+
+    #[test]
+    fn compute_ui_diff_returns_compact_diff_on_same_app_high_overlap_and_none_otherwise() {
+        let make_xml = |pkg: &str, items: &[(&str, i32)]| -> String {
+            let mut s = String::from("<hierarchy>");
+            for (label, y) in items {
+                s.push_str(&format!(
+                    r#"<node package="{pkg}" class="android.widget.Button" text="{label}" clickable="true" bounds="[0,{y}][500,{}]" />"#,
+                    y + 40
+                ));
+            }
+            s.push_str("</hierarchy>");
+            s
+        };
+
+        let prev = prune_xml(&make_xml(
+            "com.example.browser",
+            &[
+                ("Geri", 100),
+                ("İleri", 200),
+                ("Yenile", 300),
+                ("Sekmeler", 400),
+                ("Ayarlar", 500),
+                ("Eski Öğe", 600),
+            ],
+        ))
+        .unwrap();
+        assert_eq!(prev.primary_package.as_deref(), Some("com.example.browser"));
+
+        // Same app, 5/6 overlap (>50%) with 1 added & 1 removed element -> compact diff!
+        let curr_same = prune_xml(&make_xml(
+            "com.example.browser",
+            &[
+                ("Geri", 100),
+                ("İleri", 200),
+                ("Yenile", 300),
+                ("Sekmeler", 400),
+                ("Ayarlar", 500),
+                ("Yeni Öğe", 600),
+            ],
+        ))
+        .unwrap();
+        let diff = compute_ui_diff(&prev, &curr_same).expect("expected diff");
+        assert!(diff.starts_with("DEĞİŞİKLİK:\n"), "got: {diff}");
+        assert!(diff.contains("+ [6] \"Yeni Öğe\" (click)"), "got: {diff}");
+        assert!(diff.contains("- \"Eski Öğe\""), "got: {diff}");
+        assert!(diff.contains("Yeni tıklanabilir ID'ler: [6] \"Yeni Öğe\""), "got: {diff}");
+        assert!(diff.len() < curr_same.text.len());
+
+        // Different app -> None (must send full tree)
+        let curr_other_app = prune_xml(&make_xml(
+            "com.other.app",
+            &[
+                ("Geri", 100),
+                ("İleri", 200),
+                ("Yenile", 300),
+                ("Sekmeler", 400),
+                ("Ayarlar", 500),
+                ("Yeni Öğe", 600),
+            ],
+        ))
+        .unwrap();
+        assert!(compute_ui_diff(&prev, &curr_other_app).is_none());
+
+        // Same app, <=50% overlap (3/6) -> None
+        let curr_low_overlap = prune_xml(&make_xml(
+            "com.example.browser",
+            &[
+                ("Geri", 100),
+                ("İleri", 200),
+                ("Yenile", 300),
+                ("Farklı 1", 400),
+                ("Farklı 2", 500),
+                ("Farklı 3", 600),
+            ],
+        ))
+        .unwrap();
+        assert!(compute_ui_diff(&prev, &curr_low_overlap).is_none());
+
+        // Identical screen -> ultra-compact unchanged notice
+        let unchanged = compute_ui_diff(&prev, &prev).expect("expected unchanged diff");
+        assert!(unchanged.contains("ekran değişmedi"));
     }
 }

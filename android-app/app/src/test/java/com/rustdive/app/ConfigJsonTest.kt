@@ -30,7 +30,8 @@ class ConfigJsonTest {
         assertEquals("deepseek", ds.getString("provider"))
         assertEquals("sk-ds", ds.getString("api_key"))
         assertEquals("deepseek-reasoner", ds.getString("model_id"))
-        assertEquals(50, ds.getInt("max_steps"))
+        assertEquals(30, ds.getInt("max_steps"))
+        assertEquals(12, AppConfig().maxSteps)
     }
 
     @Test

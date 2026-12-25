@@ -21,6 +21,7 @@ pub struct ToolCall {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtifactKind {
     UiTree,
+    UiTreeDiff,
     Screenshot,
 }
 

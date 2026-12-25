@@ -43,6 +43,8 @@ pub enum ActionCall {
         bounds: Option<String>,
         black_at_bottom: bool,
     },
+    WebSearch { query: String },
+    WebFetch { url: String },
     Finish { summary: String },
 }
 
@@ -154,7 +156,7 @@ pub fn parse_batch_step(item: &Value) -> Result<BatchStep, String> {
                 .or_else(|_| get_string(args, "cmd"))?,
         }),
         "batch_actions" | "finish" | "ask_user" | "get_ui_tree" | "take_screenshot"
-        | "compute_chess_move" => Err(format!(
+        | "compute_chess_move" | "web_search" | "web_fetch" => Err(format!(
             "'{action_name}' aracı batch_actions içinde kullanılamaz."
         )),
         other => Err(format!("Bilinmeyen batch_actions adımı: '{other}'.")),
@@ -231,6 +233,13 @@ pub fn parse_action_call(name: &str, args: &Value) -> Result<ActionCall, String>
                 .get("black")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+        }),
+        "web_search" => Ok(ActionCall::WebSearch {
+            query: get_string(args, "q")
+                .or_else(|_| get_string(args, "query"))?,
+        }),
+        "web_fetch" => Ok(ActionCall::WebFetch {
+            url: get_string(args, "url")?,
         }),
         "finish" => Ok(ActionCall::Finish {
             summary: get_string(args, "summary")
@@ -407,6 +416,24 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "web_search",
+            description: "Web",
+            parameters: json!({
+                "type": "object",
+                "properties": {"q": {"type": "string"}},
+                "required": ["q"]
+            }),
+        },
+        ToolDefinition {
+            name: "web_fetch",
+            description: "URL",
+            parameters: json!({
+                "type": "object",
+                "properties": {"url": {"type": "string"}},
+                "required": ["url"]
+            }),
+        },
+        ToolDefinition {
             name: "finish",
             description: "End",
             parameters: json!({
@@ -430,16 +457,27 @@ mod tests {
     const V1_TOOL_SCHEMA_BYTES: usize = 4573;
 
     #[test]
-    fn defines_all_15_gemini_compatible_and_compact_tools() {
+    fn defines_all_17_gemini_compatible_and_compact_tools() {
         let defs = all_tool_definitions();
-        assert_eq!(defs.len(), 15);
+        assert_eq!(defs.len(), 17);
         let serialized = serde_json::to_string(&defs).unwrap();
         assert!(!serialized.contains("additionalProperties"));
-        // Verify >=50% raw byte reduction vs v1 (4573 bytes -> <=2286 bytes).
+        // Verify original 15-tool subset stays >=50% smaller than v1 (4573 bytes -> <=2286 bytes)
+        // and all 17 tools combined stay tightly bounded.
+        let core_15: Vec<&ToolDefinition> = defs
+            .iter()
+            .filter(|d| !matches!(d.name, "web_search" | "web_fetch"))
+            .collect();
+        let core_15_len = serde_json::to_string(&core_15).unwrap().len();
         assert!(
-            serialized.len() * 2 <= V1_TOOL_SCHEMA_BYTES,
-            "tool schemas must be >=50% smaller than v1 ({} bytes), got {} bytes",
+            core_15_len * 2 <= V1_TOOL_SCHEMA_BYTES,
+            "15-tool core subset must be >=50% smaller than v1 ({} bytes), got {} bytes",
             V1_TOOL_SCHEMA_BYTES,
+            core_15_len
+        );
+        assert!(
+            serialized.len() <= 2550,
+            "17-tool schemas must stay compact (<=2550 bytes), got {} bytes",
             serialized.len()
         );
         let names: Vec<&str> = defs.iter().map(|d| d.name).collect();
@@ -458,6 +496,8 @@ mod tests {
             "wait_ms",
             "ask_user",
             "compute_chess_move",
+            "web_search",
+            "web_fetch",
             "finish",
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");

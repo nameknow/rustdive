@@ -5,6 +5,7 @@ pub mod local_engine;
 pub mod providers;
 pub mod skills;
 pub mod tools;
+pub mod web_tools;
 pub mod xml_pruner;
 
 use std::sync::{Arc, Mutex, OnceLock};

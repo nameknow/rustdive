@@ -36,9 +36,9 @@ data class AppConfig(
         const val PROVIDER_DEEPSEEK = "deepseek"
         const val DEFAULT_GEMINI_MODEL = "gemini-2.5-flash-lite"
         const val DEFAULT_DEEPSEEK_MODEL = "deepseek-chat"
-        const val DEFAULT_MAX_STEPS = 20
+        const val DEFAULT_MAX_STEPS = 12
         const val MIN_MAX_STEPS = 1
-        const val MAX_MAX_STEPS = 50
+        const val MAX_MAX_STEPS = 30
         const val DEFAULT_STT_LOCALE = "tr-TR"
         const val EN_STT_LOCALE = "en-US"
 

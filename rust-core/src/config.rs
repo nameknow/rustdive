@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_MAX_STEPS: usize = 20;
+pub const DEFAULT_MAX_STEPS: usize = 12;
 pub const MIN_MAX_STEPS: usize = 1;
-pub const MAX_MAX_STEPS: usize = 50;
+pub const MAX_MAX_STEPS: usize = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
