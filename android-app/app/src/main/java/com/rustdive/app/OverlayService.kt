@@ -18,8 +18,11 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -84,6 +87,7 @@ import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.ViewCompositionStrategy
@@ -137,7 +141,8 @@ private data class OverlayUiState(
     val responseIsError: Boolean = false,
     val usageBadge: String = "",
     val handledLocally: Boolean = false,
-    val askQuestion: String? = null
+    val askQuestion: String? = null,
+    val clearFocusTick: Int = 0
 )
 
 private class OverlayLifecycleOwner :
@@ -187,6 +192,8 @@ class OverlayService : Service() {
     private var agentJob: Job? = null
     private var localeNoticeJob: Job? = null
     private var bottomOverscrollPx: Float = 0f
+    private var wasImeVisible: Boolean = false
+    private var savedYBeforeIme: Int? = null
 
     private val uiState = MutableStateFlow(OverlayUiState())
     private val pendingAskLock = Any()
@@ -281,20 +288,22 @@ class OverlayService : Service() {
 
     private fun attachOverlayView() {
         val density = resources.displayMetrics.density
-        @Suppress("DEPRECATION")
+        // CRITICAL: Always include FLAG_NOT_TOUCH_MODAL so touches outside the overlay bar
+        // ALWAYS pass through to the home screen / underlying apps even while typing.
+        // Do NOT set FLAG_LAYOUT_IN_SCREEN so the window respects IME / system bar bounds.
         layoutParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             x = 0
             y = (12f * density).roundToInt()
-            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
         }
 
         val owner = OverlayLifecycleOwner()
@@ -308,9 +317,26 @@ class OverlayService : Service() {
             setViewTreeSavedStateRegistryOwner(owner)
             setOnTouchListener { _, event ->
                 if (event.action == MotionEvent.ACTION_OUTSIDE && uiState.value.askQuestion == null) {
-                    setFocusable(false)
+                    releaseFocusAndHideIme()
                 }
                 false
+            }
+            setOnKeyListener { _, keyCode, event ->
+                if (keyCode == KeyEvent.KEYCODE_BACK &&
+                    event.action == KeyEvent.ACTION_UP &&
+                    uiState.value.askQuestion == null
+                ) {
+                    releaseFocusAndHideIme()
+                    true
+                } else {
+                    false
+                }
+            }
+            setOnApplyWindowInsetsListener { v, insets ->
+                val imeVisible = insets.isVisible(WindowInsets.Type.ime())
+                val imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom
+                handleImeInsetsChanged(v, imeVisible, imeBottom)
+                v.onApplyWindowInsets(insets)
             }
             setContent {
                 MaterialTheme(
@@ -329,7 +355,10 @@ class OverlayService : Service() {
                         onRequestInputFocus = { onReady -> setFocusable(true, onReady) },
                         onFocusChanged = { focused -> setFocusable(focused || state.askQuestion != null) },
                         onToggleLocale = { toggleLocale() },
-                        onMicClick = { toggleMic() },
+                        onMicClick = {
+                            releaseFocusAndHideIme()
+                            toggleMic()
+                        },
                         onSend = { submitCommand() },
                         onEmergencyStop = { emergencyStop() },
                         onClose = { stopSelf() },
@@ -346,7 +375,10 @@ class OverlayService : Service() {
                         },
                         onCopyResponse = { text -> copyToClipboard(text) },
                         onAskReply = { reply -> resolveUserReply(reply) },
-                        onDragStart = { bottomOverscrollPx = 0f },
+                        onDragStart = {
+                            bottomOverscrollPx = 0f
+                            releaseFocusAndHideIme()
+                        },
                         onDrag = { dx, dy -> moveOverlay(dx, dy) },
                         onDragEnd = { finishOverlayDrag() }
                     )
@@ -356,6 +388,70 @@ class OverlayService : Service() {
 
         overlayView = view
         windowManager.addView(view, layoutParams)
+    }
+
+    private fun handleImeInsetsChanged(view: android.view.View, imeVisible: Boolean, imeBottomPx: Int) {
+        val density = resources.displayMetrics.density
+        if (imeVisible && imeBottomPx > 0) {
+            wasImeVisible = true
+            // Check whether the OEM (e.g., HiOS/MIUI) failed to pan our overlay above the IME.
+            val loc = IntArray(2)
+            view.getLocationOnScreen(loc)
+            val viewBottomOnScreen = loc[1] + view.height
+            val screenHeight = resources.displayMetrics.heightPixels
+            val imeTopOnScreen = screenHeight - imeBottomPx
+            val minGapPx = (8f * density).roundToInt()
+            if (view.height > 0 && viewBottomOnScreen > imeTopOnScreen - minGapPx) {
+                if (savedYBeforeIme == null) {
+                    savedYBeforeIme = layoutParams.y
+                }
+                val targetY = (imeBottomPx + (12f * density).roundToInt())
+                    .coerceAtLeast(savedYBeforeIme ?: 0)
+                if (layoutParams.y != targetY) {
+                    layoutParams.y = targetY
+                    try {
+                        windowManager.updateViewLayout(view, layoutParams)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        } else if (wasImeVisible && !imeVisible) {
+            wasImeVisible = false
+            restoreYAfterIme()
+            if (uiState.value.askQuestion == null) {
+                uiState.update { it.copy(clearFocusTick = it.clearFocusTick + 1) }
+                setFocusable(false)
+            }
+        }
+    }
+
+    private fun restoreYAfterIme() {
+        val savedY = savedYBeforeIme ?: return
+        savedYBeforeIme = null
+        val view = overlayView ?: return
+        if (layoutParams.y != savedY) {
+            layoutParams.y = savedY
+            try {
+                windowManager.updateViewLayout(view, layoutParams)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun releaseFocusAndHideIme() {
+        mainHandler.post {
+            val view = overlayView
+            if (view != null) {
+                try {
+                    val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                    imm.hideSoftInputFromWindow(view.windowToken, 0)
+                } catch (_: Exception) {
+                }
+            }
+            restoreYAfterIme()
+            uiState.update { it.copy(clearFocusTick = it.clearFocusTick + 1) }
+            setFocusable(false)
+        }
     }
 
     private fun detachOverlayView() {
@@ -375,10 +471,13 @@ class OverlayService : Service() {
         mainHandler.post {
             val view = overlayView ?: return@post
             val currentFlags = layoutParams.flags
+            val baseFlags = currentFlags or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
             val targetFlags = if (focusable) {
-                currentFlags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+                baseFlags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
             } else {
-                currentFlags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                baseFlags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
             }
             if (currentFlags != targetFlags) {
                 layoutParams.flags = targetFlags
@@ -403,6 +502,7 @@ class OverlayService : Service() {
         layoutParams.x += dx.roundToInt()
         // With Gravity.BOTTOM, dragging UP (negative dy) increases bottom margin y.
         layoutParams.y = (layoutParams.y - dy.roundToInt()).coerceAtLeast(0)
+        savedYBeforeIme = null
         try {
             windowManager.updateViewLayout(view, layoutParams)
         } catch (_: Exception) {
@@ -470,11 +570,9 @@ class OverlayService : Service() {
             return
         }
 
-        if (uiState.value.isListening) {
-            speechHelper.stop()
-        }
-        // Immediately restore FLAG_NOT_FOCUSABLE so taps/pastes hit underlying apps.
-        setFocusable(false)
+        speechHelper.stop()
+        // Immediately restore FLAG_NOT_FOCUSABLE and dismiss keyboard so taps/pastes hit underlying apps.
+        releaseFocusAndHideIme()
 
         ConversationStore.appendUser(command, source = "overlay")
         val recordedAssistant = AtomicBoolean(false)
@@ -657,7 +755,7 @@ class OverlayService : Service() {
         latch.await()
 
         uiState.update { it.copy(askQuestion = null) }
-        setFocusable(false)
+        releaseFocusAndHideIme()
         return replyRef.get()
     }
 
@@ -669,7 +767,7 @@ class OverlayService : Service() {
             pendingAskReply = null
         }
         uiState.update { it.copy(askQuestion = null) }
-        setFocusable(false)
+        releaseFocusAndHideIme()
     }
 
     private fun emergencyStop() {
@@ -693,7 +791,7 @@ class OverlayService : Service() {
         if (uiState.value.isListening) {
             speechHelper.stop()
         }
-        setFocusable(false)
+        releaseFocusAndHideIme()
         uiState.update {
             it.copy(
                 isRunningAgent = false,
@@ -709,9 +807,11 @@ class OverlayService : Service() {
         val nm = getSystemService(NotificationManager::class.java)
         val channel = NotificationChannel(
             CHANNEL_ID,
-            getString(R.string.overlay_channel_name),
+            "RustDive Yüzen Çubuk",
             NotificationManager.IMPORTANCE_LOW
-        )
+        ).apply {
+            description = "Yalnızca kullanıcı açıkken çalışan ekran üstü komut çubuğu."
+        }
         nm.createNotificationChannel(channel)
     }
 
@@ -771,6 +871,7 @@ private fun GeminiBottomOverlay(
     var copiedRecently by remember { mutableStateOf(false) }
     val mainFocusRequester = remember { FocusRequester() }
     val askFocusRequester = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val haptic = LocalHapticFeedback.current
     val screenWidth = LocalConfiguration.current.screenWidthDp.dp
@@ -784,6 +885,13 @@ private fun GeminiBottomOverlay(
         targetValue = if (state.isListening) Color(0xFFEF4444) else Color(0xFF232836),
         label = "micBg"
     )
+
+    LaunchedEffect(state.clearFocusTick) {
+        if (state.clearFocusTick > 0) {
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
+        }
+    }
 
     LaunchedEffect(copiedRecently) {
         if (copiedRecently) {

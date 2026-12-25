@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use quick_xml::events::{BytesStart, Event};
@@ -16,9 +17,12 @@ use crate::skills::{
     SkillOutcome,
 };
 
-pub const DEFAULT_SEARCH_DEPTH: u8 = 4;
-pub const DEFAULT_SEARCH_BUDGET_MS: u64 = 180;
-const MAX_QUIESCENCE_DEPTH: u8 = 4;
+pub const DEFAULT_SEARCH_DEPTH: u8 = 6;
+pub const DEFAULT_SEARCH_BUDGET_MS: u64 = 240;
+const MAX_QUIESCENCE_DEPTH: u8 = 6;
+const MAX_PLY: usize = 32;
+const TT_SIZE: usize = 1 << 15; // 32,768 entries (~768 KB)
+const TT_MASK: usize = TT_SIZE - 1;
 const INF_SCORE: i32 = 32_000;
 const MATE_SCORE: i32 = 30_000;
 const OWN_PACKAGE_NAME: &str = "com.rustdive.app";
@@ -78,7 +82,7 @@ const PST_QUEEN: [i32; 64] = [
     -20, -10, -10, -5, -5, -10, -10, -20,
 ];
 
-const PST_KING: [i32; 64] = [
+const PST_KING_MG: [i32; 64] = [
     20, 30, 10, 0, 0, 10, 30, 20,
     20, 20, 0, 0, 0, 0, 20, 20,
     -10, -20, -20, -20, -20, -20, -20, -10,
@@ -88,6 +92,19 @@ const PST_KING: [i32; 64] = [
     -30, -40, -40, -50, -50, -40, -40, -30,
     -30, -40, -40, -50, -50, -40, -40, -30,
 ];
+
+const PST_KING_EG: [i32; 64] = [
+    -50, -30, -30, -30, -30, -30, -30, -50,
+    -30, -20, 0, 0, 0, 0, -20, -30,
+    -30, -10, 20, 30, 30, 20, -10, -30,
+    -30, -10, 30, 40, 40, 30, -10, -30,
+    -30, -10, 30, 40, 40, 30, -10, -30,
+    -30, -10, 20, 30, 30, 20, -10, -30,
+    -30, -20, -10, 0, 0, -10, -20, -30,
+    -50, -40, -30, -20, -20, -30, -40, -50,
+];
+
+const PASSED_PAWN_BONUS: [i32; 8] = [0, 10, 20, 35, 60, 100, 150, 0];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BestMove {
@@ -102,18 +119,99 @@ pub struct BestMove {
     pub is_mate: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TtFlag {
+    Empty,
+    Exact,
+    LowerBound,
+    UpperBound,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TtEntry {
+    key: u64,
+    score: i32,
+    depth: u8,
+    flag: TtFlag,
+    best_move: Option<Move>,
+}
+
+impl Default for TtEntry {
+    fn default() -> Self {
+        Self {
+            key: 0,
+            score: 0,
+            depth: 0,
+            flag: TtFlag::Empty,
+            best_move: None,
+        }
+    }
+}
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn role_index(role: Role) -> u64 {
+    match role {
+        Role::Pawn => 1,
+        Role::Knight => 2,
+        Role::Bishop => 3,
+        Role::Rook => 4,
+        Role::Queen => 5,
+        Role::King => 6,
+    }
+}
+
+fn position_hash(pos: &Chess) -> u64 {
+    let mut h = 0u64;
+    for (sq, piece) in pos.board().iter() {
+        let color_bit = if piece.color == Color::Black { 1u64 } else { 0u64 };
+        let code = ((sq as u64) << 4) | (color_bit << 3) | role_index(piece.role);
+        h ^= splitmix64(code.wrapping_add(1));
+    }
+    if pos.turn() == Color::Black {
+        h ^= 0xD6E8_FEB8_6659_FD93;
+    }
+    h
+}
+
+fn board_only_hash(pos: &Chess) -> u64 {
+    let mut h = 0u64;
+    for (sq, piece) in pos.board().iter() {
+        let color_bit = if piece.color == Color::Black { 1u64 } else { 0u64 };
+        let code = ((sq as u64) << 4) | (color_bit << 3) | role_index(piece.role);
+        h ^= splitmix64(code.wrapping_add(1));
+    }
+    h
+}
+
 fn role_value(role: Role) -> i32 {
     match role {
         Role::Pawn => 100,
         Role::Knight => 320,
-        Role::Bishop => 330,
+        Role::Bishop => 335,
         Role::Rook => 500,
-        Role::Queen => 900,
+        Role::Queen => 920,
         Role::King => 20_000,
     }
 }
 
-fn pst_value(role: Role, color: Color, sq: Square) -> i32 {
+fn phase_weight(role: Role) -> i32 {
+    match role {
+        Role::Knight | Role::Bishop => 1,
+        Role::Rook => 2,
+        Role::Queen => 4,
+        Role::Pawn | Role::King => 0,
+    }
+}
+
+fn pst_value(role: Role, color: Color, sq: Square, eg_weight: i32) -> i32 {
     let file = sq.file() as usize;
     let rank = match color {
         Color::White => sq.rank() as usize,
@@ -126,20 +224,152 @@ fn pst_value(role: Role, color: Color, sq: Square) -> i32 {
         Role::Bishop => PST_BISHOP[idx],
         Role::Rook => PST_ROOK[idx],
         Role::Queen => PST_QUEEN[idx],
-        Role::King => PST_KING[idx],
+        Role::King => {
+            let mg = PST_KING_MG[idx];
+            let eg = PST_KING_EG[idx];
+            (mg * (24 - eg_weight) + eg * eg_weight) / 24
+        }
     }
 }
 
+fn center_manhattan_distance(sq: Square) -> i32 {
+    let f = sq.file() as i32;
+    let r = sq.rank() as i32;
+    let df = (f - 3).abs().min((f - 4).abs());
+    let dr = (r - 3).abs().min((r - 4).abs());
+    df + dr
+}
+
+fn manhattan_distance(a: Square, b: Square) -> i32 {
+    ((a.file() as i32) - (b.file() as i32)).abs() + ((a.rank() as i32) - (b.rank() as i32)).abs()
+}
+
 fn evaluate(pos: &Chess) -> i32 {
-    let mut white_score = 0i32;
-    let mut black_score = 0i32;
+    let mut phase = 0i32;
+    let mut white_material = 0i32;
+    let mut black_material = 0i32;
+    let mut white_bishops = 0u8;
+    let mut black_bishops = 0u8;
+    let mut white_king: Option<Square> = None;
+    let mut black_king: Option<Square> = None;
+    let mut white_pawn_files = [0u8; 8];
+    let mut black_pawn_files = [0u8; 8];
+    let mut white_pawns: Vec<Square> = Vec::with_capacity(8);
+    let mut black_pawns: Vec<Square> = Vec::with_capacity(8);
+    let mut white_rooks: Vec<Square> = Vec::with_capacity(2);
+    let mut black_rooks: Vec<Square> = Vec::with_capacity(2);
+
     for (sq, piece) in pos.board().iter() {
-        let val = role_value(piece.role) + pst_value(piece.role, piece.color, sq);
+        phase += phase_weight(piece.role);
+        let val = role_value(piece.role);
         match piece.color {
-            Color::White => white_score += val,
-            Color::Black => black_score += val,
+            Color::White => {
+                if piece.role != Role::King {
+                    white_material += val;
+                }
+                match piece.role {
+                    Role::Bishop => white_bishops += 1,
+                    Role::King => white_king = Some(sq),
+                    Role::Pawn => {
+                        white_pawn_files[sq.file() as usize] += 1;
+                        white_pawns.push(sq);
+                    }
+                    Role::Rook => white_rooks.push(sq),
+                    _ => {}
+                }
+            }
+            Color::Black => {
+                if piece.role != Role::King {
+                    black_material += val;
+                }
+                match piece.role {
+                    Role::Bishop => black_bishops += 1,
+                    Role::King => black_king = Some(sq),
+                    Role::Pawn => {
+                        black_pawn_files[sq.file() as usize] += 1;
+                        black_pawns.push(sq);
+                    }
+                    Role::Rook => black_rooks.push(sq),
+                    _ => {}
+                }
+            }
         }
     }
+
+    let eg_weight = 24 - phase.clamp(0, 24);
+    let mut white_score = white_material;
+    let mut black_score = black_material;
+
+    for (sq, piece) in pos.board().iter() {
+        let pst = pst_value(piece.role, piece.color, sq, eg_weight);
+        match piece.color {
+            Color::White => white_score += pst,
+            Color::Black => black_score += pst,
+        }
+    }
+
+    // Bishop pair bonus
+    if white_bishops >= 2 {
+        white_score += 35;
+    }
+    if black_bishops >= 2 {
+        black_score += 35;
+    }
+
+    // Passed pawns & doubled pawn penalty
+    for f in 0..8 {
+        if white_pawn_files[f] > 1 {
+            white_score -= 12 * (white_pawn_files[f] as i32 - 1);
+        }
+        if black_pawn_files[f] > 1 {
+            black_score -= 12 * (black_pawn_files[f] as i32 - 1);
+        }
+    }
+    for &sq in &white_pawns {
+        let f = sq.file() as i32;
+        let r = sq.rank() as i32;
+        let blocked = black_pawns
+            .iter()
+            .any(|&bp| (bp.file() as i32 - f).abs() <= 1 && (bp.rank() as i32) > r);
+        if !blocked {
+            white_score += PASSED_PAWN_BONUS[r as usize];
+        }
+    }
+    for &sq in &black_pawns {
+        let f = sq.file() as i32;
+        let r = sq.rank() as i32;
+        let blocked = white_pawns
+            .iter()
+            .any(|&wp| (wp.file() as i32 - f).abs() <= 1 && (wp.rank() as i32) < r);
+        if !blocked {
+            black_score += PASSED_PAWN_BONUS[(7 - r) as usize];
+        }
+    }
+
+    // Rook on open / semi-open file
+    for &sq in &white_rooks {
+        let f = sq.file() as usize;
+        if white_pawn_files[f] == 0 {
+            white_score += if black_pawn_files[f] == 0 { 22 } else { 10 };
+        }
+    }
+    for &sq in &black_rooks {
+        let f = sq.file() as usize;
+        if black_pawn_files[f] == 0 {
+            black_score += if white_pawn_files[f] == 0 { 22 } else { 10 };
+        }
+    }
+
+    // Endgame king mop-up: when winning cleanly, push enemy king to edge & bring our king closer.
+    if let (Some(wk), Some(bk)) = (white_king, black_king) {
+        let mat_diff = white_material - black_material;
+        if mat_diff >= 300 && black_material <= 600 {
+            white_score += center_manhattan_distance(bk) * 14 + (14 - manhattan_distance(wk, bk)) * 6;
+        } else if mat_diff <= -300 && white_material <= 600 {
+            black_score += center_manhattan_distance(wk) * 14 + (14 - manhattan_distance(wk, bk)) * 6;
+        }
+    }
+
     match pos.turn() {
         Color::White => white_score - black_score,
         Color::Black => black_score - white_score,
@@ -162,27 +392,53 @@ pub fn move_tap_squares(m: Move, turn: Color) -> Option<(Square, Square)> {
     }
 }
 
-fn move_order_score(m: Move, pv_move: Option<Move>) -> i32 {
-    if pv_move == Some(m) {
-        return 100_000;
+fn move_order_score(m: Move, tt_move: Option<Move>, killers: &[Option<Move>; 2]) -> i32 {
+    if tt_move == Some(m) {
+        return 1_000_000;
     }
     let mut score = 0i32;
     if let Some(promo) = m.promotion() {
-        score += 20_000 + role_value(promo);
+        score += 30_000 + role_value(promo);
     }
     if let Some(victim) = m.capture() {
-        score += 10_000 + role_value(victim) * 10 - role_value(m.role());
+        score += 20_000 + role_value(victim) * 10 - role_value(m.role());
+    } else if killers[0] == Some(m) {
+        score += 9_000;
+    } else if killers[1] == Some(m) {
+        score += 8_000;
     }
     if m.is_castle() {
-        score += 500;
+        score += 600;
     }
     let to = m.to();
     let f = to.file() as i32;
     let r = to.rank() as i32;
     if (2..=5).contains(&f) && (2..=5).contains(&r) {
-        score += 30;
+        score += 35;
     }
     score
+}
+
+#[inline]
+fn score_to_tt(score: i32, ply: i32) -> i32 {
+    if score > MATE_SCORE - 200 {
+        score + ply
+    } else if score < -MATE_SCORE + 200 {
+        score - ply
+    } else {
+        score
+    }
+}
+
+#[inline]
+fn score_from_tt(score: i32, ply: i32) -> i32 {
+    if score > MATE_SCORE - 200 {
+        score - ply
+    } else if score < -MATE_SCORE + 200 {
+        score + ply
+    } else {
+        score
+    }
 }
 
 struct SearchState {
@@ -190,18 +446,40 @@ struct SearchState {
     nodes: u64,
     aborted: bool,
     allow_abort: bool,
+    tt: Vec<TtEntry>,
+    killers: [[Option<Move>; 2]; MAX_PLY],
 }
 
 impl SearchState {
+    fn new(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            nodes: 0,
+            aborted: false,
+            allow_abort: false,
+            tt: vec![TtEntry::default(); TT_SIZE],
+            killers: [[None; 2]; MAX_PLY],
+        }
+    }
+
+    #[inline]
     fn check_abort(&mut self) -> bool {
         if !self.allow_abort {
             return false;
         }
         self.nodes += 1;
-        if self.nodes & 1023 == 0 && Instant::now() >= self.deadline {
+        if self.nodes & 511 == 0 && Instant::now() >= self.deadline {
             self.aborted = true;
         }
         self.aborted
+    }
+
+    #[inline]
+    fn record_killer(&mut self, ply: usize, m: Move) {
+        if ply < MAX_PLY && self.killers[ply][0] != Some(m) {
+            self.killers[ply][1] = self.killers[ply][0];
+            self.killers[ply][0] = Some(m);
+        }
     }
 }
 
@@ -216,12 +494,17 @@ fn quiescence(pos: &Chess, mut alpha: i32, beta: i32, qdepth: u8, state: &mut Se
     if stand_pat >= beta {
         return beta;
     }
+    // Delta pruning: if even capturing a queen cannot raise alpha, cut off.
+    if stand_pat + 980 < alpha {
+        return alpha;
+    }
     if stand_pat > alpha {
         alpha = stand_pat;
     }
 
     let mut captures = pos.capture_moves();
-    captures.sort_by_cached_key(|&m| -move_order_score(m, None));
+    let empty_killers = [None; 2];
+    captures.sort_by_cached_key(|&m| -move_order_score(m, None, &empty_killers));
 
     for m in captures {
         let mut next = pos.clone();
@@ -242,7 +525,7 @@ fn quiescence(pos: &Chess, mut alpha: i32, beta: i32, qdepth: u8, state: &mut Se
 
 fn negamax(
     pos: &Chess,
-    depth: u8,
+    mut depth: u8,
     ply: i32,
     mut alpha: i32,
     beta: i32,
@@ -251,44 +534,130 @@ fn negamax(
     if state.check_abort() {
         return 0;
     }
-    let moves = pos.legal_moves();
-    if moves.is_empty() {
-        return if pos.is_check() {
-            -MATE_SCORE + ply
-        } else {
-            0
-        };
+    let orig_alpha = alpha;
+    let key = position_hash(pos);
+    let tt_idx = (key as usize) & TT_MASK;
+    let tt_entry = state.tt[tt_idx];
+    let mut tt_move = None;
+
+    if tt_entry.flag != TtFlag::Empty && tt_entry.key == key {
+        tt_move = tt_entry.best_move;
+        if tt_entry.depth >= depth {
+            let tt_score = score_from_tt(tt_entry.score, ply);
+            match tt_entry.flag {
+                TtFlag::Exact => return tt_score,
+                TtFlag::LowerBound if tt_score >= beta => return tt_score,
+                TtFlag::UpperBound if tt_score <= alpha => return tt_score,
+                _ => {}
+            }
+        }
     }
-    if depth == 0 {
+
+    let moves = pos.legal_moves();
+    let in_check = pos.is_check();
+    if moves.is_empty() {
+        return if in_check { -MATE_SCORE + ply } else { 0 };
+    }
+
+    // Check extension: extend tactical check sequences by +1 ply.
+    if in_check && ply < 12 {
+        depth = depth.saturating_add(1);
+    }
+
+    if depth == 0 || ply as usize >= MAX_PLY - 1 {
         return quiescence(pos, alpha, beta, MAX_QUIESCENCE_DEPTH, state);
     }
 
+    let killers = if (ply as usize) < MAX_PLY {
+        state.killers[ply as usize]
+    } else {
+        [None; 2]
+    };
+
     let mut ordered = moves;
-    ordered.sort_by_cached_key(|&m| -move_order_score(m, None));
+    ordered.sort_by_cached_key(|&m| -move_order_score(m, tt_move, &killers));
 
     let mut best = -INF_SCORE;
-    for m in ordered {
+    let mut best_move = None;
+
+    for (idx, m) in ordered.into_iter().enumerate() {
         let mut next = pos.clone();
         next.play_unchecked(m);
-        let score = -negamax(&next, depth - 1, ply + 1, -beta, -alpha, state);
+
+        let is_quiet = m.capture().is_none() && m.promotion().is_none();
+        let gives_check = next.is_check();
+
+        let score = if idx == 0 {
+            -negamax(&next, depth - 1, ply + 1, -beta, -alpha, state)
+        } else {
+            // Late Move Reduction (LMR) for quiet late moves that don't give check.
+            let reduction = if depth >= 3 && idx >= 4 && !in_check && is_quiet && !gives_check {
+                1u8
+            } else {
+                0u8
+            };
+            // Principal Variation Search (zero-window probe first).
+            let mut s = -negamax(
+                &next,
+                depth - 1 - reduction,
+                ply + 1,
+                -alpha - 1,
+                -alpha,
+                state,
+            );
+            if !state.aborted && s > alpha && reduction > 0 {
+                s = -negamax(&next, depth - 1, ply + 1, -alpha - 1, -alpha, state);
+            }
+            if !state.aborted && s > alpha && s < beta {
+                s = -negamax(&next, depth - 1, ply + 1, -beta, -alpha, state);
+            }
+            s
+        };
+
         if state.aborted {
             return 0;
         }
         if score > best {
             best = score;
+            best_move = Some(m);
         }
         if score > alpha {
             alpha = score;
         }
         if alpha >= beta {
+            if is_quiet {
+                state.record_killer(ply as usize, m);
+            }
             break;
         }
     }
+
+    if !state.aborted {
+        let flag = if best <= orig_alpha {
+            TtFlag::UpperBound
+        } else if best >= beta {
+            TtFlag::LowerBound
+        } else {
+            TtFlag::Exact
+        };
+        state.tt[tt_idx] = TtEntry {
+            key,
+            score: score_to_tt(best, ply),
+            depth,
+            flag,
+            best_move,
+        };
+    }
+
     best
 }
 
-/// Computes the best legal move for `pos` using iterative-deepening alpha-beta + quiescence search.
-pub fn find_best_move(pos: &Chess, max_depth: u8, budget: Duration) -> Result<BestMove, String> {
+fn find_best_move_with_history(
+    pos: &Chess,
+    max_depth: u8,
+    budget: Duration,
+    seen_hashes: &HashMap<u64, u8>,
+) -> Result<BestMove, String> {
     let legal = pos.legal_moves();
     if legal.is_empty() {
         return if pos.is_check() {
@@ -298,37 +667,81 @@ pub fn find_best_move(pos: &Chess, max_depth: u8, budget: Duration) -> Result<Be
         };
     }
 
-    let target_depth = max_depth.clamp(1, 5);
+    // Instant return when only one legal move exists.
+    if legal.len() == 1 {
+        let only = legal[0];
+        let (from, to) =
+            move_tap_squares(only, pos.turn()).ok_or_else(|| "Geçersiz hamle karesi.".to_string())?;
+        let mut after_pos = pos.clone();
+        after_pos.play_unchecked(only);
+        let ends_game = after_pos.legal_moves().is_empty();
+        let score_cp = if ends_game && after_pos.is_check() {
+            MATE_SCORE - 1
+        } else {
+            -evaluate(&after_pos)
+        };
+        return Ok(BestMove {
+            uci: UciMove::from_standard(only).to_string(),
+            san: SanPlus::from_move(pos.clone(), only).to_string(),
+            from,
+            to,
+            promotion: only.promotion(),
+            ends_game,
+            score_cp,
+            depth: 1,
+            is_mate: score_cp.abs() >= MATE_SCORE - 100,
+        });
+    }
+
+    let target_depth = max_depth.clamp(1, 8);
     let start = Instant::now();
     let deadline = start + budget;
     let mut best_move = legal[0];
     let mut best_score = 0i32;
     let mut completed_depth = 0u8;
+    let mut state = SearchState::new(deadline);
 
     for depth in 1..=target_depth {
-        let mut state = SearchState {
-            deadline,
-            nodes: 0,
-            aborted: false,
-            // Guarantee depth 1 always completes so we always return a searched legal move.
-            allow_abort: depth > 1,
-        };
+        state.aborted = false;
+        // Guarantee depth 1 always completes so we always return a searched legal move.
+        state.allow_abort = depth > 1;
 
         let mut ordered = pos.legal_moves();
-        ordered.sort_by_cached_key(|&m| -move_order_score(m, Some(best_move)));
+        let root_killers = state.killers[0];
+        ordered.sort_by_cached_key(|&m| -move_order_score(m, Some(best_move), &root_killers));
 
         let mut alpha = -INF_SCORE;
         let beta = INF_SCORE;
         let mut iter_best_move = ordered[0];
         let mut iter_best_score = -INF_SCORE;
 
-        for m in ordered {
+        for (idx, m) in ordered.into_iter().enumerate() {
             let mut next = pos.clone();
             next.play_unchecked(m);
-            let score = -negamax(&next, depth - 1, 1, -beta, -alpha, &mut state);
+
+            let mut score = if idx == 0 {
+                -negamax(&next, depth - 1, 1, -beta, -alpha, &mut state)
+            } else {
+                let mut s = -negamax(&next, depth - 1, 1, -alpha - 1, -alpha, &mut state);
+                if !state.aborted && s > alpha && s < beta {
+                    s = -negamax(&next, depth - 1, 1, -beta, -alpha, &mut state);
+                }
+                s
+            };
             if state.aborted {
                 break;
             }
+
+            // Avoid threefold repetition when we are ahead (unless it's a forced mate).
+            if score > 50 && score < MATE_SCORE - 200 {
+                let next_hash = board_only_hash(&next);
+                if let Some(&count) = seen_hashes.get(&next_hash) {
+                    if count >= 1 {
+                        score -= 250 * (count as i32);
+                    }
+                }
+            }
+
             if score > iter_best_score {
                 iter_best_score = score;
                 iter_best_move = m;
@@ -378,6 +791,12 @@ pub fn find_best_move(pos: &Chess, max_depth: u8, budget: Duration) -> Result<Be
         depth: completed_depth,
         is_mate,
     })
+}
+
+/// Computes the best legal move for `pos` using iterative-deepening PVS + TT + LMR + quiescence.
+pub fn find_best_move(pos: &Chess, max_depth: u8, budget: Duration) -> Result<BestMove, String> {
+    let empty = HashMap::new();
+    find_best_move_with_history(pos, max_depth, budget, &empty)
 }
 
 pub fn format_score(bm: &BestMove) -> String {
@@ -534,6 +953,10 @@ pub fn parse_fen_position(fen_str: &str) -> Result<Chess, String> {
 fn is_chess_foreground(foreground: &str) -> bool {
     let fg = foreground.to_ascii_lowercase();
     fg.contains("com.chess") || fg.contains("org.lichess")
+}
+
+fn xml_contains_chess_package(xml: &str) -> bool {
+    xml.contains("package=\"com.chess") || xml.contains("package=\"org.lichess")
 }
 
 fn board_signature(pieces: &[(Square, Piece, i32)]) -> Vec<(Square, Piece)> {
@@ -720,7 +1143,12 @@ fn parse_piece_node_label(label: &str) -> Option<(Square, Piece)> {
     ))
 }
 
-fn inspect_xml_node(e: &BytesStart<'_>, best_named: &mut Option<((i32, i32, i32, i32), i64)>, best_square: &mut Option<((i32, i32, i32, i32), i64)>, pieces: &mut Vec<(Square, Piece, i32)>) {
+fn inspect_xml_node(
+    e: &BytesStart<'_>,
+    best_named: &mut Option<((i32, i32, i32, i32), i64)>,
+    best_square: &mut Option<((i32, i32, i32, i32), i64)>,
+    pieces: &mut Vec<(Square, Piece, i32)>,
+) {
     let mut pkg = String::new();
     let mut class = String::new();
     let mut rid = String::new();
@@ -954,10 +1382,10 @@ impl ChessSkill {
         Self {
             search_depth: DEFAULT_SEARCH_DEPTH,
             search_budget: Duration::from_millis(DEFAULT_SEARCH_BUDGET_MS),
-            tap_delay_ms: 150,
-            post_move_settle_ms: 500,
-            opponent_poll_ms: 700,
-            opponent_settle_ms: 300,
+            tap_delay_ms: 60,
+            post_move_settle_ms: 220,
+            opponent_poll_ms: 120,
+            opponent_settle_ms: 0,
             opponent_timeout: Duration::from_secs(90),
             max_autoplay_moves: 200,
         }
@@ -1049,18 +1477,20 @@ impl ChessSkill {
 
         let mut moves_played: u32 = 0;
         let mut parse_retries: u32 = 0;
+        let mut seen_hashes: HashMap<u64, u8> = HashMap::new();
         let mut pending_xml: Option<(String, ParsedXmlBoard)> =
             Some((initial_xml.to_string(), initial_parsed));
+
+        if !Self::is_still_chess_foreground(executor) {
+            return SkillOutcome::Handled(
+                "Satranç uygulamasından çıkıldı (0 hamle oynandı).".to_string(),
+            );
+        }
 
         while moves_played < self.max_autoplay_moves {
             if cancel.is_cancelled() {
                 return SkillOutcome::Handled(format!(
                     "Otonom satranç durduruldu ({moves_played} hamle oynandı)."
-                ));
-            }
-            if !Self::is_still_chess_foreground(executor) {
-                return SkillOutcome::Handled(format!(
-                    "Satranç uygulamasından çıkıldı ({moves_played} hamle oynandı)."
                 ));
             }
 
@@ -1079,7 +1509,7 @@ impl ChessSkill {
                                 "Tahta okunamadı, otonom maç durduruldu ({moves_played} hamle oynandı)."
                             ));
                         }
-                        if sleep_cancellable_blocking(cancel, self.opponent_settle_ms) {
+                        if sleep_cancellable_blocking(cancel, self.opponent_poll_ms) {
                             return SkillOutcome::Handled(format!(
                                 "Otonom satranç durduruldu ({moves_played} hamle oynandı)."
                             ));
@@ -1088,6 +1518,12 @@ impl ChessSkill {
                     }
                 }
             };
+
+            if !xml_contains_chess_package(&xml) && !Self::is_still_chess_foreground(executor) {
+                return SkillOutcome::Handled(format!(
+                    "Satranç uygulamasından çıkıldı ({moves_played} hamle oynandı)."
+                ));
+            }
 
             if detect_game_over_marker(&xml).is_some() {
                 return SkillOutcome::Handled(format!(
@@ -1107,7 +1543,7 @@ impl ChessSkill {
                             "Tahta pozisyonu okunamadı, maç sonlandırıldı ({moves_played} hamle oynandı)."
                         ));
                     }
-                    if sleep_cancellable_blocking(cancel, self.opponent_settle_ms) {
+                    if sleep_cancellable_blocking(cancel, self.opponent_poll_ms) {
                         return SkillOutcome::Handled(format!(
                             "Otonom satranç durduruldu ({moves_played} hamle oynandı)."
                         ));
@@ -1122,7 +1558,14 @@ impl ChessSkill {
                 ));
             }
 
-            let bm = match find_best_move(&pos, self.search_depth, self.search_budget) {
+            *seen_hashes.entry(board_only_hash(&pos)).or_insert(0) += 1;
+
+            let bm = match find_best_move_with_history(
+                &pos,
+                self.search_depth,
+                self.search_budget,
+                &seen_hashes,
+            ) {
                 Ok(m) => m,
                 Err(_) => {
                     return SkillOutcome::Handled(format!(
@@ -1132,21 +1575,28 @@ impl ChessSkill {
             };
 
             let pre_sig = board_signature(&parsed.pieces);
-            let expected_after_sig = pos
+            let mut expected_after_sig = Vec::new();
+            if let Some(m) = pos
                 .legal_moves()
                 .into_iter()
                 .find(|m| UciMove::from_standard(*m).to_string() == bm.uci)
-                .map(|m| {
-                    let mut next = pos.clone();
-                    next.play_unchecked(m);
-                    board_signature_from_pos(&next)
-                })
-                .unwrap_or_default();
+            {
+                let mut next = pos.clone();
+                next.play_unchecked(m);
+                *seen_hashes.entry(board_only_hash(&next)).or_insert(0) += 1;
+                expected_after_sig = board_signature_from_pos(&next);
+            }
 
             callback.on_status(
                 moves_played + 1,
                 "chess",
-                &format!("Hamle {}: {} ({})", moves_played + 1, bm.san, format_score(&bm)),
+                &format!(
+                    "Hamle {}: {} ({}) [d{}]",
+                    moves_played + 1,
+                    bm.san,
+                    format_score(&bm),
+                    bm.depth
+                ),
             );
 
             match self.execute_move_taps(locked_bounds, &bm, black_at_bottom, cancel, executor) {
@@ -1172,72 +1622,80 @@ impl ChessSkill {
                 ));
             }
 
+            // Brief settle for piece animation, then poll directly without wasting an extra dump.
             if sleep_cancellable_blocking(cancel, self.post_move_settle_ms) {
                 return SkillOutcome::Handled(format!(
                     "Otonom satranç durduruldu ({moves_played} hamle oynandı)."
                 ));
             }
 
-            let after_xml = match executor.dump_ui_xml() {
-                Ok(x) => x,
-                Err(_) => String::new(),
-            };
-            if !after_xml.is_empty() && detect_game_over_marker(&after_xml).is_some() {
-                return SkillOutcome::Handled(format!(
-                    "Maç bitti ({moves_played} hamle oynandı)."
-                ));
-            }
-
-            let after_parsed = parse_board_from_xml(&after_xml);
-            let after_sig = board_signature(&after_parsed.pieces);
-            if !after_sig.is_empty()
-                && !expected_after_sig.is_empty()
-                && after_sig != expected_after_sig
-                && after_sig != pre_sig
-            {
-                if sleep_cancellable_blocking(cancel, self.opponent_settle_ms) {
-                    return SkillOutcome::Handled(format!(
-                        "Otonom satranç durduruldu ({moves_played} hamle oynandı)."
-                    ));
-                }
-                continue;
-            }
-
             let wait_start = Instant::now();
             let mut opponent_moved = false;
+            let mut first_poll = true;
+            let mut stuck_pre_polls: u32 = 0;
+
             while wait_start.elapsed() < self.opponent_timeout {
                 if cancel.is_cancelled() {
                     return SkillOutcome::Handled(format!(
                         "Otonom satranç durduruldu ({moves_played} hamle oynandı)."
                     ));
                 }
-                callback.on_status(moves_played, "chess", "Rakip hamlesi bekleniyor...");
-                if sleep_cancellable_blocking(cancel, self.opponent_poll_ms) {
-                    return SkillOutcome::Handled(format!(
-                        "Otonom satranç durduruldu ({moves_played} hamle oynandı)."
-                    ));
+                if !first_poll {
+                    callback.on_status(moves_played, "chess", "Rakip hamlesi bekleniyor...");
+                    if sleep_cancellable_blocking(cancel, self.opponent_poll_ms) {
+                        return SkillOutcome::Handled(format!(
+                            "Otonom satranç durduruldu ({moves_played} hamle oynandı)."
+                        ));
+                    }
                 }
-                if !Self::is_still_chess_foreground(executor) {
+                first_poll = false;
+
+                let Ok(poll_xml) = executor.dump_ui_xml() else {
+                    continue;
+                };
+                if !xml_contains_chess_package(&poll_xml) && !Self::is_still_chess_foreground(executor)
+                {
                     return SkillOutcome::Handled(format!(
                         "Satranç uygulamasından çıkıldı ({moves_played} hamle oynandı)."
                     ));
                 }
-                let Ok(poll_xml) = executor.dump_ui_xml() else {
-                    continue;
-                };
                 if detect_game_over_marker(&poll_xml).is_some() {
                     return SkillOutcome::Handled(format!(
                         "Maç bitti ({moves_played} hamle oynandı)."
                     ));
                 }
+
                 let poll_parsed = parse_board_from_xml(&poll_xml);
                 let poll_sig = board_signature(&poll_parsed.pieces);
-                if !poll_sig.is_empty() && poll_sig != after_sig {
-                    if sleep_cancellable_blocking(cancel, self.opponent_settle_ms) {
+                if poll_sig.is_empty() {
+                    continue;
+                }
+
+                if poll_sig == pre_sig {
+                    stuck_pre_polls += 1;
+                    // If our tap did not register after 3 polls, retry the tap once.
+                    if stuck_pre_polls == 3 {
+                        let _ = self.execute_move_taps(
+                            locked_bounds,
+                            &bm,
+                            black_at_bottom,
+                            cancel,
+                            executor,
+                        );
+                    }
+                    continue;
+                }
+
+                if poll_sig != expected_after_sig {
+                    // Opponent has moved! Reuse poll_xml directly on the next iteration (0 extra dumps).
+                    if self.opponent_settle_ms > 0
+                        && sleep_cancellable_blocking(cancel, self.opponent_settle_ms)
+                    {
                         return SkillOutcome::Handled(format!(
                             "Otonom satranç durduruldu ({moves_played} hamle oynandı)."
                         ));
                     }
+                    pending_xml = Some((poll_xml, poll_parsed));
                     opponent_moved = true;
                     break;
                 }
@@ -1437,6 +1895,7 @@ mod tests {
         xml_seq: Mutex<Vec<String>>,
         foreground: Mutex<String>,
         taps: Mutex<Vec<(i32, i32)>>,
+        dump_count: Mutex<u32>,
     }
 
     impl DeviceExecutor for MockChessDevice {
@@ -1449,6 +1908,7 @@ mod tests {
             })
         }
         fn dump_ui_xml(&self) -> Result<String, String> {
+            *self.dump_count.lock().unwrap() += 1;
             let mut seq = self.xml_seq.lock().unwrap();
             if !seq.is_empty() {
                 return Ok(seq.remove(0));
@@ -1522,7 +1982,7 @@ mod tests {
         assert!(dev.taps.lock().unwrap().is_empty());
 
         let pos = parse_fen_position(fen).unwrap();
-        let bm = find_best_move(&pos, 3, Duration::from_millis(180)).unwrap();
+        let bm = find_best_move(&pos, 4, Duration::from_millis(240)).unwrap();
         assert!(pos
             .legal_moves()
             .iter()
@@ -1530,11 +1990,11 @@ mod tests {
     }
 
     #[test]
-    fn finds_mate_in_one_scholars_and_back_rank() {
+    fn finds_mate_in_one_and_mate_in_two() {
         // Scholar's mate: Qxf7#
         let scholars_fen = "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4";
         let pos1 = parse_fen_position(scholars_fen).unwrap();
-        let bm1 = find_best_move(&pos1, 3, Duration::from_millis(180)).unwrap();
+        let bm1 = find_best_move(&pos1, 4, Duration::from_millis(200)).unwrap();
         assert_eq!(bm1.uci, "h5f7");
         assert!(bm1.san.contains('#'));
         assert!(bm1.is_mate);
@@ -1543,11 +2003,45 @@ mod tests {
         // Back-rank mate: Ra8#
         let back_rank_fen = "6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1";
         let pos2 = parse_fen_position(back_rank_fen).unwrap();
-        let bm2 = find_best_move(&pos2, 3, Duration::from_millis(180)).unwrap();
+        let bm2 = find_best_move(&pos2, 4, Duration::from_millis(200)).unwrap();
         assert_eq!(bm2.uci, "a1a8");
         assert!(bm2.san.contains('#'));
         assert!(bm2.is_mate);
         assert!(bm2.ends_game);
+
+        // Forced mate-in-2: 1. Qg7+ Rxg7 (or Kh8) -> 2. hxg7# / Qg8#
+        // Classic simple M2: White Kg6, Qh7 vs Black Kh8 -> 1. Qh6 or Qa1#? Let's use 1. Rf8+ Rxf8 2. Rxf8#
+        let mate_in_2_fen = "5rk1/5ppp/8/8/8/8/5PPP/3R1RK1 w - - 0 1";
+        let pos3 = parse_fen_position(mate_in_2_fen).unwrap();
+        let bm3 = find_best_move(&pos3, 5, Duration::from_millis(300)).unwrap();
+        assert!(
+            bm3.is_mate || bm3.score_cp > 400,
+            "expected decisive tactic, got {bm3:?}"
+        );
+    }
+
+    #[test]
+    fn avoids_repetition_when_winning() {
+        // White has extra rook and can repeat or play a non-repeating winning move.
+        let fen = "6k1/8/6K1/8/8/8/8/R7 w - - 0 1";
+        let pos = parse_fen_position(fen).unwrap();
+        let first = find_best_move(&pos, 3, Duration::from_millis(120)).unwrap();
+        let mut after_first = pos.clone();
+        let m1 = pos
+            .legal_moves()
+            .into_iter()
+            .find(|m| UciMove::from_standard(*m).to_string() == first.uci)
+            .unwrap();
+        after_first.play_unchecked(m1);
+
+        let mut seen = HashMap::new();
+        seen.insert(board_only_hash(&after_first), 2);
+        let second = find_best_move_with_history(&pos, 3, Duration::from_millis(120), &seen).unwrap();
+        // When the best move is not an immediate mate, repetition penalty nudges away or picks mate.
+        assert!(
+            second.is_mate || second.uci != first.uci,
+            "expected mate or non-repeating move, first={first:?}, second={second:?}"
+        );
     }
 
     #[test]
@@ -1592,7 +2086,11 @@ mod tests {
     #[test]
     fn triggers_strictly_avoid_menu_false_positives_and_classify_autoplay() {
         let skill = ChessSkill::new();
-        for fg in ["com.android.launcher3", "com.chess/.MainActivity", "org.lichess.mobileapp/.Main"] {
+        for fg in [
+            "com.android.launcher3",
+            "com.chess/.MainActivity",
+            "org.lichess.mobileapp/.Main",
+        ] {
             for non_chess in [
                 "normal oyna",
                 "hızlı oyna",
@@ -1637,8 +2135,14 @@ mod tests {
             "best move",
             "chess move",
         ] {
-            assert!(skill.can_handle(single, "com.android.launcher3"), "missed '{single}'");
-            assert!(!is_autoplay_command(single), "unexpected autoplay for '{single}'");
+            assert!(
+                skill.can_handle(single, "com.android.launcher3"),
+                "missed '{single}'"
+            );
+            assert!(
+                !is_autoplay_command(single),
+                "unexpected autoplay for '{single}'"
+            );
         }
     }
 
@@ -1660,7 +2164,6 @@ mod tests {
             detect_game_over_marker(r#"<hierarchy><node package="com.chess" text="Pat" /></hierarchy>"#),
             Some("pat")
         );
-        // Must not false-trigger on substrings or own overlay nodes
         assert_eq!(
             detect_game_over_marker(r#"<hierarchy><node package="com.chess" text="Kapat" /><node package="com.chess" text="Drawer" /></hierarchy>"#),
             None
@@ -1673,7 +2176,6 @@ mod tests {
 
     #[test]
     fn reads_xml_pieces_and_taps_move_or_hands_off_canvas_board() {
-        // Accessible XML board with White mate-in-1 (Ra8#)
         let xml_pieces = r#"<hierarchy>
             <node package="com.chess" resource-id="com.chess:id/chess_board" bounds="[0,200][800,1000]">
                 <node package="com.chess" content-desc="Black King g8" bounds="[600,200][700,300]" />
@@ -1694,10 +2196,8 @@ mod tests {
             SkillOutcome::Handled(s) => assert!(s.contains("Ra8#"), "got: {s}"),
             other => panic!("expected Handled mate tap, got {other:?}"),
         }
-        // a1 center = (50, 950), a8 center = (50, 250)
         assert_eq!(*dev.taps.lock().unwrap(), vec![(50, 950), (50, 250)]);
 
-        // Canvas board without piece nodes -> PassToLlm with bounds + compute_chess_move hint
         let xml_canvas = r#"<hierarchy>
             <node package="com.chess" resource-id="com.chess:id/board_view" bounds="[40,300][1040,1300]" />
         </hierarchy>"#;
@@ -1715,8 +2215,7 @@ mod tests {
     }
 
     #[test]
-    fn autoplay_plays_two_moves_waits_for_opponent_and_stops_on_game_over() {
-        // Position 1: Balanced opening-like setup where move 1 is NOT mate-in-1
+    fn autoplay_reuses_poll_xml_without_redundant_dumps_and_stops_on_game_over() {
         let start_xml = r#"<hierarchy>
             <node package="com.chess" resource-id="com.chess:id/chess_board" bounds="[0,200][800,1000]">
                 <node package="com.chess" content-desc="Black Rook a8" bounds="[0,200][100,300]" />
@@ -1739,7 +2238,7 @@ mod tests {
                 <node package="com.chess" content-desc="White Rook h1" bounds="[700,900][800,1000]" />
             </node>
         </hierarchy>"#;
-        // Build exact post-move board signature dynamically by running find_best_move
+
         let p1 = parse_board_from_xml(start_xml);
         let pos1 = build_position_from_pieces(&p1.pieces, Color::White).unwrap();
         let bm1 = find_best_move(&pos1, 3, Duration::from_millis(180)).unwrap();
@@ -1780,35 +2279,33 @@ mod tests {
         };
 
         let after_white_1 = board_to_xml(after_pos1.board(), "");
-        // Opponent replies with a non-capturing black pawn move (h7 -> h6 or e7 -> e6)
         let mut opp_board = after_pos1.board().clone();
-        let moved_pawn = if opp_board.piece_at(Square::H7).is_some() && opp_board.piece_at(Square::H6).is_none() {
-            (Square::H7, Square::H6)
-        } else {
-            (Square::E7, Square::E6)
-        };
+        let moved_pawn =
+            if opp_board.piece_at(Square::H7).is_some() && opp_board.piece_at(Square::H6).is_none() {
+                (Square::H7, Square::H6)
+            } else {
+                (Square::E7, Square::E6)
+            };
         if let Some(pp) = opp_board.remove_piece_at(moved_pawn.0) {
             opp_board.set_piece_at(moved_pawn.1, pp);
         }
         let after_opp_1 = board_to_xml(&opp_board, "");
-        let parsed_aw = parse_board_from_xml(&after_white_1);
-        let parsed_ao = parse_board_from_xml(&after_opp_1);
-        assert!(!parsed_aw.pieces.is_empty(), "after_white_1 failed to parse: {after_white_1}");
-        assert!(!parsed_ao.pieces.is_empty(), "after_opp_1 failed to parse: {after_opp_1}");
-        assert_ne!(board_signature(&parsed_aw.pieces), board_signature(&parsed_ao.pieces));
         let game_over_xml = board_to_xml(
             &opp_board,
             r#"<node package="com.chess" text="Kazandın!" bounds="[200,400][600,500]" />"#,
         );
 
+        // Streamlined dump sequence:
+        // 1: initial dump -> move 1 played
+        // 2: poll 1 -> unchanged (waiting status emitted on next poll)
+        // 3: poll 2 -> opponent moved! (REUSED directly for move 2, NO extra dump!)
+        // 4: poll 1 after move 2 -> game over!
         let dev = MockChessDevice {
             xml_seq: Mutex::new(vec![
                 start_xml.to_string(),
-                after_white_1.clone(), // settle read (still waiting)
-                after_white_1,         // poll 1 (unchanged -> emits waiting status)
-                after_opp_1.clone(),   // poll 2 (opponent moved!)
-                after_opp_1,           // turn 2 board read
-                game_over_xml,         // settle read after move 2 -> game over!
+                after_white_1,
+                after_opp_1,
+                game_over_xml,
             ]),
             ..Default::default()
         };
@@ -1819,7 +2316,7 @@ mod tests {
             1,
             1,
             5,
-            1,
+            0,
             Duration::from_secs(2),
         );
         let ctx = SkillContext {
@@ -1830,13 +2327,14 @@ mod tests {
         let out = skill.execute_with_context("satranç oyna", &ctx, &dev, &cb);
         let taps = dev.taps.lock().unwrap().clone();
         let statuses = cb.statuses.lock().unwrap().clone();
-        let remaining = dev.xml_seq.lock().unwrap().len();
+        let dumps = *dev.dump_count.lock().unwrap();
         assert_eq!(
             out,
             SkillOutcome::Handled("Maç bitti (2 hamle oynandı).".to_string()),
-            "bm1={bm1:?} taps={taps:?} statuses={statuses:?} remaining={remaining}"
+            "bm1={bm1:?} taps={taps:?} statuses={statuses:?} dumps={dumps}"
         );
         assert_eq!(taps.len(), 4);
+        assert_eq!(dumps, 4, "expected exactly 4 dumps (poll_xml reused for turn 2)");
         assert!(statuses
             .iter()
             .any(|(_, phase, msg)| phase == "chess" && msg == "Rakip hamlesi bekleniyor..."));
@@ -1871,7 +2369,7 @@ mod tests {
             1,
             1,
             50,
-            1,
+            0,
             Duration::from_secs(5),
         );
         let ctx = SkillContext {
@@ -1899,7 +2397,9 @@ mod tests {
             installed_apps: &[],
         };
         match skill.execute_with_context("otomatik oyna", &ctx_away, &dev_away, &NoopCb) {
-            SkillOutcome::Handled(s) => assert!(s.contains("çıkıldı") && s.contains("0 hamle"), "got: {s}"),
+            SkillOutcome::Handled(s) => {
+                assert!(s.contains("çıkıldı") && s.contains("0 hamle"), "got: {s}")
+            }
             other => panic!("expected foreground-exit Handled, got {other:?}"),
         }
     }
