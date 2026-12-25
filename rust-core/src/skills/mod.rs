@@ -1,4 +1,5 @@
 pub mod app_control;
+pub mod chess;
 pub mod direct_tap;
 pub mod play_store;
 pub mod system_control;

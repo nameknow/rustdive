@@ -38,6 +38,11 @@ pub enum ActionCall {
     BatchActions { actions: Vec<BatchStep> },
     WaitMs { ms: u64 },
     AskUser { question: String },
+    ComputeChessMove {
+        fen: String,
+        bounds: Option<String>,
+        black_at_bottom: bool,
+    },
     Finish { summary: String },
 }
 
@@ -148,7 +153,8 @@ pub fn parse_batch_step(item: &Value) -> Result<BatchStep, String> {
             command: get_string(args, "command")
                 .or_else(|_| get_string(args, "cmd"))?,
         }),
-        "batch_actions" | "finish" | "ask_user" | "get_ui_tree" | "take_screenshot" => Err(format!(
+        "batch_actions" | "finish" | "ask_user" | "get_ui_tree" | "take_screenshot"
+        | "compute_chess_move" => Err(format!(
             "'{action_name}' aracı batch_actions içinde kullanılamaz."
         )),
         other => Err(format!("Bilinmeyen batch_actions adımı: '{other}'.")),
@@ -187,10 +193,12 @@ pub fn parse_action_call(name: &str, args: &Value) -> Result<ActionCall, String>
             Ok(ActionCall::PressKey { key })
         }
         "open_app" => Ok(ActionCall::OpenApp {
-            package_or_name: get_string(args, "package_or_name")?,
+            package_or_name: get_string(args, "package_or_name")
+                .or_else(|_| get_string(args, "pkg"))?,
         }),
         "run_shell" => Ok(ActionCall::RunShell {
-            command: get_string(args, "command")?,
+            command: get_string(args, "command")
+                .or_else(|_| get_string(args, "cmd"))?,
         }),
         "batch_actions" => {
             let arr = args
@@ -210,10 +218,23 @@ pub fn parse_action_call(name: &str, args: &Value) -> Result<ActionCall, String>
             ms: get_u64(args, "ms")?.min(5000),
         }),
         "ask_user" => Ok(ActionCall::AskUser {
-            question: get_string(args, "question")?,
+            question: get_string(args, "question")
+                .or_else(|_| get_string(args, "q"))?,
+        }),
+        "compute_chess_move" => Ok(ActionCall::ComputeChessMove {
+            fen: get_string(args, "fen")?,
+            bounds: args
+                .get("bounds")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            black_at_bottom: args
+                .get("black")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         }),
         "finish" => Ok(ActionCall::Finish {
-            summary: get_string(args, "summary")?,
+            summary: get_string(args, "summary")
+                .or_else(|_| get_string(args, "s"))?,
         }),
         other => Err(format!("Bilinmeyen araç: '{other}'.")),
     }
@@ -235,23 +256,23 @@ pub fn canonicalize_value(val: Value) -> Value {
     }
 }
 
-/// Returns all 14 ultra-compact Gemini/OpenAI-compatible tool definitions
+/// Returns all 15 ultra-compact Gemini/OpenAI-compatible tool definitions
 /// (>50% smaller total serialized JSON bytes vs v1's 4573 bytes) with deterministic key order.
 pub fn all_tool_definitions() -> Vec<ToolDefinition> {
     let mut defs = vec![
         ToolDefinition {
             name: "get_ui_tree",
-            description: "UI [id]",
+            description: "UI",
             parameters: json!({}),
         },
         ToolDefinition {
             name: "take_screenshot",
-            description: "Vision",
+            description: "SS",
             parameters: json!({}),
         },
         ToolDefinition {
             name: "tap_id",
-            description: "[id] bas",
+            description: "id",
             parameters: json!({
                 "type": "object",
                 "properties": {"id": {"type": "integer"}},
@@ -260,7 +281,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "tap_xy",
-            description: "xy bas",
+            description: "xy",
             parameters: json!({
                 "type": "object",
                 "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}},
@@ -269,31 +290,30 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "long_press",
-            description: "Uzun",
+            description: "LP",
             parameters: json!({
                 "type": "object",
-                "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "ms": {"type": "integer"}},
+                "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}},
                 "required": ["x", "y"]
             }),
         },
         ToolDefinition {
             name: "swipe",
-            description: "Kaydır",
+            description: "Sw",
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "x1": {"type": "integer"},
                     "y1": {"type": "integer"},
                     "x2": {"type": "integer"},
-                    "y2": {"type": "integer"},
-                    "ms": {"type": "integer"}
+                    "y2": {"type": "integer"}
                 },
                 "required": ["x1", "y1", "x2", "y2"]
             }),
         },
         ToolDefinition {
             name: "type_text",
-            description: "Yaz",
+            description: "Tx",
             parameters: json!({
                 "type": "object",
                 "properties": {"text": {"type": "string"}},
@@ -302,7 +322,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "press_key",
-            description: "HOME/BACK/ENTER/DEL/RECENTS",
+            description: "HOME/BACK/ENTER",
             parameters: json!({
                 "type": "object",
                 "properties": {"key": {"type": "string"}},
@@ -311,25 +331,25 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "open_app",
-            description: "Aç",
+            description: "App",
             parameters: json!({
                 "type": "object",
-                "properties": {"package_or_name": {"type": "string"}},
-                "required": ["package_or_name"]
+                "properties": {"pkg": {"type": "string"}},
+                "required": ["pkg"]
             }),
         },
         ToolDefinition {
             name: "run_shell",
-            description: "Shell",
+            description: "Sh",
             parameters: json!({
                 "type": "object",
-                "properties": {"command": {"type": "string"}},
-                "required": ["command"]
+                "properties": {"cmd": {"type": "string"}},
+                "required": ["cmd"]
             }),
         },
         ToolDefinition {
             name: "batch_actions",
-            description: "Toplu",
+            description: "Batch",
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -357,7 +377,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "wait_ms",
-            description: "Bekle",
+            description: "W",
             parameters: json!({
                 "type": "object",
                 "properties": {"ms": {"type": "integer"}},
@@ -366,20 +386,33 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "ask_user",
-            description: "Sor",
+            description: "Ask",
             parameters: json!({
                 "type": "object",
-                "properties": {"question": {"type": "string"}},
-                "required": ["question"]
+                "properties": {"q": {"type": "string"}},
+                "required": ["q"]
+            }),
+        },
+        ToolDefinition {
+            name: "compute_chess_move",
+            description: "FEN",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "fen": {"type": "string"},
+                    "bounds": {"type": "string"},
+                    "black": {"type": "boolean"}
+                },
+                "required": ["fen"]
             }),
         },
         ToolDefinition {
             name: "finish",
-            description: "Bitir",
+            description: "End",
             parameters: json!({
                 "type": "object",
-                "properties": {"summary": {"type": "string"}},
-                "required": ["summary"]
+                "properties": {"s": {"type": "string"}},
+                "required": ["s"]
             }),
         },
     ];
@@ -397,9 +430,9 @@ mod tests {
     const V1_TOOL_SCHEMA_BYTES: usize = 4573;
 
     #[test]
-    fn defines_all_14_gemini_compatible_and_compact_tools() {
+    fn defines_all_15_gemini_compatible_and_compact_tools() {
         let defs = all_tool_definitions();
-        assert_eq!(defs.len(), 14);
+        assert_eq!(defs.len(), 15);
         let serialized = serde_json::to_string(&defs).unwrap();
         assert!(!serialized.contains("additionalProperties"));
         // Verify >=50% raw byte reduction vs v1 (4573 bytes -> <=2286 bytes).
@@ -424,6 +457,7 @@ mod tests {
             "batch_actions",
             "wait_ms",
             "ask_user",
+            "compute_chess_move",
             "finish",
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");

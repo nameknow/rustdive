@@ -666,6 +666,27 @@ impl AgentRunner {
                             Err(e) => format!("Hata: {e}"),
                         }
                     }
+                    ActionCall::ComputeChessMove {
+                        fen,
+                        bounds,
+                        black_at_bottom,
+                    } => {
+                        self.callback
+                            .on_status(step, "chess", "Satranç motoru hesaplıyor...");
+                        match self
+                            .run_blocking(move |_| {
+                                crate::skills::chess::compute_move_for_tool(
+                                    &fen,
+                                    bounds.as_deref(),
+                                    black_at_bottom,
+                                )
+                            })
+                            .await
+                        {
+                            Ok(out) => out,
+                            Err(e) => format!("Hata: {e}"),
+                        }
+                    }
                 };
 
                 if self.repeat_count >= LOOP_WARN_THRESHOLD {
@@ -1354,5 +1375,62 @@ mod tests {
         assert!(SYSTEM_PROMPT.contains("market://"));
         assert!(SYSTEM_PROMPT.contains("batch_actions"));
         assert!(SYSTEM_PROMPT.contains("finish"));
+    }
+
+    #[tokio::test]
+    async fn compute_chess_move_tool_returns_mate_and_coordinates() {
+        let histories = Arc::new(Mutex::new(Vec::new()));
+        let provider = Box::new(MockProvider::new(
+            "gemini-2.5-flash-lite",
+            true,
+            VecDeque::from([
+                LlmResponse {
+                    text: None,
+                    reasoning_content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "1".into(),
+                        name: "compute_chess_move".into(),
+                        arguments: json!({
+                            "fen": "6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1",
+                            "bounds": "[0,200][800,1000]",
+                            "black": false
+                        }),
+                        thought_signature: None,
+                    }],
+                    usage: TokenUsage::default(),
+                },
+                LlmResponse {
+                    text: None,
+                    reasoning_content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "2".into(),
+                        name: "finish".into(),
+                        arguments: json!({"summary": "Mat hamlesi hesaplandı."}),
+                        thought_signature: None,
+                    }],
+                    usage: TokenUsage::default(),
+                },
+            ]),
+            Arc::clone(&histories),
+        ));
+        let mut runner = AgentRunner::with_local_engine(
+            provider,
+            Arc::new(MockDevice::default()),
+            Arc::new(MockStatus::default()),
+            CancelHandle::new(),
+            5,
+            LocalDecisionEngine::empty(),
+        );
+        let res = runner.run("Tahtayı çöz").await.unwrap();
+        assert_eq!(res, "Mat hamlesi hesaplandı.");
+        let hist2 = &histories.lock().unwrap()[1];
+        match &hist2[2] {
+            Message::ToolResults(rs) => {
+                assert!(rs[0].output.contains("Ra8#"), "got: {}", rs[0].output);
+                assert!(rs[0].output.contains("tap_from=(50,950)"), "got: {}", rs[0].output);
+                assert!(rs[0].output.contains("tap_to=(50,250)"), "got: {}", rs[0].output);
+            }
+            _ => panic!("expected compute_chess_move tool result"),
+        }
     }
 }

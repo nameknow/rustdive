@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use crate::bridge::{CancelHandle, DeviceExecutor, StatusCallback};
 use crate::skills::app_control::AppControlSkill;
+use crate::skills::chess::ChessSkill;
 use crate::skills::direct_tap::DirectTapSkill;
 use crate::skills::play_store::PlayStoreSkill;
 use crate::skills::system_control::SystemControlSkill;
@@ -177,6 +178,7 @@ impl LocalDecisionEngine {
             step_wait_ms: DEFAULT_STEP_WAIT_MS,
             step_poll_ms: UI_STABLE_POLL_INTERVAL_MS,
         };
+        engine.register(Box::new(ChessSkill::new()));
         engine.register(Box::new(PlayStoreSkill::new()));
         engine.register(Box::new(SystemControlSkill));
         engine.register(Box::new(AppControlSkill::with_installed_apps(apps)));
