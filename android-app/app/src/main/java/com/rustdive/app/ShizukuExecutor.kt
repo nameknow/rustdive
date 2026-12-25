@@ -58,6 +58,9 @@ object ShizukuExecutor : RustBridge.DeviceExecutorCallback {
     @Volatile
     private var askUserHandler: ((String) -> String)? = null
 
+    @Volatile
+    private var cachedInstalledApps: List<Pair<String, String>>? = null
+
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private val userServiceConnection = object : ServiceConnection {
@@ -367,21 +370,55 @@ object ShizukuExecutor : RustBridge.DeviceExecutorCallback {
         throw IllegalStateException("Uygulama açılamadı: $target ($monkeyOut)")
     }
 
-    private fun resolvePackageByLabel(query: String): String? {
-        val ctx = appContext ?: return null
+    fun getInstalledLauncherApps(forceRefresh: Boolean = false): List<Pair<String, String>> {
+        if (!forceRefresh) {
+            cachedInstalledApps?.let { return it }
+        }
+        val ctx = appContext ?: return emptyList()
         val pm = ctx.packageManager
         val tr = Locale("tr", "TR")
-        val qLower = query.lowercase(tr)
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val apps = pm.queryIntentActivities(intent, 0)
-        val exact = apps.firstOrNull {
-            it.loadLabel(pm).toString().lowercase(tr) == qLower
+        val seen = LinkedHashSet<String>()
+        val result = ArrayList<Pair<String, String>>()
+
+        val resolved = try {
+            pm.queryIntentActivities(intent, 0)
+        } catch (_: Throwable) {
+            emptyList()
         }
-        if (exact != null) return exact.activityInfo.packageName
-        val partial = apps.firstOrNull {
-            it.loadLabel(pm).toString().lowercase(tr).contains(qLower)
+
+        for (info in resolved) {
+            val pkg = info.activityInfo?.packageName?.trim().orEmpty()
+            if (pkg.isEmpty() || pkg == ctx.packageName) continue
+            val label = try {
+                info.loadLabel(pm).toString().trim()
+            } catch (_: Throwable) {
+                pkg
+            }.ifBlank { pkg }
+            val key = "${label.lowercase(tr)}|$pkg"
+            if (seen.add(key)) {
+                result.add(label to pkg)
+            }
         }
-        return partial?.activityInfo?.packageName
+
+        val collator = java.text.Collator.getInstance(tr)
+        val sorted = result.sortedWith { a, b -> collator.compare(a.first, b.first) }
+        cachedInstalledApps = sorted
+        return sorted
+    }
+
+    private fun resolvePackageByLabel(query: String): String? {
+        val tr = Locale("tr", "TR")
+        val qLower = query.lowercase(tr)
+        val apps = getInstalledLauncherApps()
+        val exact = apps.firstOrNull { (label, _) ->
+            label.lowercase(tr) == qLower
+        }
+        if (exact != null) return exact.second
+        val partial = apps.firstOrNull { (label, _) ->
+            label.lowercase(tr).contains(qLower)
+        }
+        return partial?.second
     }
 
     override fun runShell(command: String): String {

@@ -48,5 +48,29 @@ class ConfigJsonTest {
         assertEquals("ds-key", parsed.getString("api_key"))
         assertEquals("deepseek-chat", parsed.getString("model_id"))
         assertEquals(1, parsed.getInt("max_steps"))
+        assertEquals(false, parsed.has("installed_apps"))
+    }
+
+    @Test
+    fun serializesInstalledAppsAndOmitsWhenEmpty() {
+        val apps = listOf(
+            "Garanti BBVA" to "com.garanti.cepsubes",
+            "e-Devlet" to "tr.gov.turkiye.edevlet.kapisi"
+        )
+        val json = JSONObject(
+            AppConfig.buildRustConfigJson(
+                provider = "gemini",
+                apiKey = "AIza-key",
+                modelId = "gemini-2.5-flash-lite",
+                maxSteps = 15,
+                installedApps = apps
+            )
+        )
+        val arr = json.getJSONArray("installed_apps")
+        assertEquals(2, arr.length())
+        assertEquals("Garanti BBVA", arr.getJSONArray(0).getString(0))
+        assertEquals("com.garanti.cepsubes", arr.getJSONArray(0).getString(1))
+        assertEquals("e-Devlet", arr.getJSONArray(1).getString(0))
+        assertEquals("tr.gov.turkiye.edevlet.kapisi", arr.getJSONArray(1).getString(1))
     }
 }

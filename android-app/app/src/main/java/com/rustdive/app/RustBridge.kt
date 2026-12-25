@@ -21,6 +21,13 @@ object RustBridge {
 
     interface AgentStatusCallback {
         fun onStatus(step: Int, phase: String, message: String)
+        fun onUsage(
+            apiRequests: Int,
+            inputTokens: Long,
+            outputTokens: Long,
+            handledLocally: Boolean,
+            badge: String
+        ) {}
         fun onFinished(summary: String)
         fun onError(error: String)
     }

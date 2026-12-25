@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import org.json.JSONArray
 import org.json.JSONObject
 
 data class AppConfig(
@@ -21,12 +22,14 @@ data class AppConfig(
     fun activeModelId(): String =
         if (activeProvider == PROVIDER_DEEPSEEK) deepseekModelId else geminiModelId
 
-    fun toRustConfigJson(): String = buildRustConfigJson(
-        provider = activeProvider,
-        apiKey = activeApiKey().trim(),
-        modelId = activeModelId().trim(),
-        maxSteps = maxSteps
-    )
+    fun toRustConfigJson(installedApps: List<Pair<String, String>> = emptyList()): String =
+        buildRustConfigJson(
+            provider = activeProvider,
+            apiKey = activeApiKey().trim(),
+            modelId = activeModelId().trim(),
+            maxSteps = maxSteps,
+            installedApps = installedApps
+        )
 
     companion object {
         const val PROVIDER_GEMINI = "gemini"
@@ -43,16 +46,24 @@ data class AppConfig(
             provider: String,
             apiKey: String,
             modelId: String,
-            maxSteps: Int
+            maxSteps: Int,
+            installedApps: List<Pair<String, String>> = emptyList()
         ): String {
             val normalizedProvider =
                 if (provider.equals(PROVIDER_DEEPSEEK, ignoreCase = true)) PROVIDER_DEEPSEEK else PROVIDER_GEMINI
-            return JSONObject()
+            val obj = JSONObject()
                 .put("provider", normalizedProvider)
                 .put("api_key", apiKey)
                 .put("model_id", modelId)
                 .put("max_steps", maxSteps.coerceIn(MIN_MAX_STEPS, MAX_MAX_STEPS))
-                .toString()
+            if (installedApps.isNotEmpty()) {
+                val arr = JSONArray()
+                for ((label, pkg) in installedApps) {
+                    arr.put(JSONArray().put(label).put(pkg))
+                }
+                obj.put("installed_apps", arr)
+            }
+            return obj.toString()
         }
     }
 }
