@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod bridge;
 pub mod config;
+pub mod engines;
 pub mod local_engine;
 pub mod loop_detector;
 pub mod providers;
