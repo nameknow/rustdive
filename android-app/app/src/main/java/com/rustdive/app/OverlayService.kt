@@ -22,7 +22,9 @@ import android.view.MotionEvent
 import android.view.WindowManager
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -70,15 +72,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.text.TextStyle
@@ -119,7 +125,9 @@ import kotlin.math.roundToInt
 
 private data class OverlayUiState(
     val inputText: String = "",
+    val lastCommand: String? = null,
     val sttLocale: String = AppConfig.DEFAULT_STT_LOCALE,
+    val localeNotice: String? = null,
     val isListening: Boolean = false,
     val isRunningAgent: Boolean = false,
     val step: Int = 0,
@@ -176,6 +184,8 @@ class OverlayService : Service() {
     private var overlayView: ComposeView? = null
     private var lifecycleOwner: OverlayLifecycleOwner? = null
     private var agentJob: Job? = null
+    private var localeNoticeJob: Job? = null
+    private var bottomOverscrollPx: Float = 0f
 
     private val uiState = MutableStateFlow(OverlayUiState())
     private val pendingAskLock = Any()
@@ -282,7 +292,7 @@ class OverlayService : Service() {
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             x = 0
-            y = (16f * density).roundToInt()
+            y = (12f * density).roundToInt()
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         }
 
@@ -306,7 +316,7 @@ class OverlayService : Service() {
                     colorScheme = darkColorScheme(
                         primary = Color(0xFFF97316),
                         secondary = Color(0xFF38BDF8),
-                        surface = Color(0xE814161D),
+                        surface = Color(0xF012141B),
                         onSurface = Color(0xFFF1F5F9),
                         error = Color(0xFFEF4444)
                     )
@@ -325,6 +335,7 @@ class OverlayService : Service() {
                         onDismissResponse = {
                             uiState.update {
                                 it.copy(
+                                    lastCommand = null,
                                     responseText = null,
                                     responseIsError = false,
                                     usageBadge = "",
@@ -334,7 +345,9 @@ class OverlayService : Service() {
                         },
                         onCopyResponse = { text -> copyToClipboard(text) },
                         onAskReply = { reply -> resolveUserReply(reply) },
-                        onDrag = { dx, dy -> moveOverlay(dx, dy) }
+                        onDragStart = { bottomOverscrollPx = 0f },
+                        onDrag = { dx, dy -> moveOverlay(dx, dy) },
+                        onDragEnd = { finishOverlayDrag() }
                     )
                 }
             }
@@ -379,12 +392,28 @@ class OverlayService : Service() {
 
     private fun moveOverlay(dx: Float, dy: Float) {
         val view = overlayView ?: return
+        val density = resources.displayMetrics.density
+        val bottomThresholdPx = (16f * density).roundToInt()
+        if (dy > 0f && layoutParams.y <= bottomThresholdPx) {
+            bottomOverscrollPx += dy
+        } else if (dy < 0f) {
+            bottomOverscrollPx = 0f
+        }
         layoutParams.x += dx.roundToInt()
         // With Gravity.BOTTOM, dragging UP (negative dy) increases bottom margin y.
         layoutParams.y = (layoutParams.y - dy.roundToInt()).coerceAtLeast(0)
         try {
             windowManager.updateViewLayout(view, layoutParams)
         } catch (_: Exception) {
+        }
+    }
+
+    private fun finishOverlayDrag() {
+        val closeThresholdPx = 60f * resources.displayMetrics.density
+        val shouldClose = bottomOverscrollPx >= closeThresholdPx
+        bottomOverscrollPx = 0f
+        if (shouldClose) {
+            stopSelf()
         }
     }
 
@@ -405,9 +434,17 @@ class OverlayService : Service() {
         } else {
             AppConfig.DEFAULT_STT_LOCALE
         }
-        uiState.update { it.copy(sttLocale = next) }
+        val notice = if (next == AppConfig.DEFAULT_STT_LOCALE) "Ses dili: TR" else "Ses dili: EN"
+        uiState.update { it.copy(sttLocale = next, localeNotice = notice) }
         val cfg = configStore.load().copy(sttLocale = next)
         configStore.save(cfg)
+        localeNoticeJob?.cancel()
+        localeNoticeJob = serviceScope.launch {
+            delay(1800)
+            uiState.update { state ->
+                if (state.localeNotice == notice) state.copy(localeNotice = null) else state
+            }
+        }
     }
 
     private fun toggleMic() {
@@ -422,6 +459,7 @@ class OverlayService : Service() {
         if (config.activeApiKey().isBlank() || config.activeModelId().isBlank()) {
             uiState.update {
                 it.copy(
+                    lastCommand = command,
                     responseText = "API anahtarı veya Model ID eksik. Uygulamadan ayarlayın.",
                     responseIsError = true,
                     usageBadge = "",
@@ -440,6 +478,7 @@ class OverlayService : Service() {
         uiState.update {
             it.copy(
                 inputText = "",
+                lastCommand = command,
                 isRunningAgent = true,
                 step = 0,
                 statusText = "Başlatılıyor...",
@@ -652,11 +691,13 @@ class OverlayService : Service() {
     }
 }
 
-private val GlassSurface = Color(0xE814161D)
-private val GlassBorder = Color(0x2AFFFFFF)
-private val InputBg = Color(0xFF1E222D)
+private val GlassSurface = Color(0xF012141B)
+private val GlassBorder = Color(0x24FFFFFF)
+private val UserBubbleBg = Color(0xFF222838)
+private val InputBg = Color(0xFF1A1F2B)
 private val AccentOrange = Color(0xFFF97316)
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun GeminiBottomOverlay(
     state: OverlayUiState,
@@ -671,13 +712,22 @@ private fun GeminiBottomOverlay(
     onDismissResponse: () -> Unit,
     onCopyResponse: (String) -> Unit,
     onAskReply: (String) -> Unit,
-    onDrag: (Float, Float) -> Unit
+    onDragStart: () -> Unit,
+    onDrag: (Float, Float) -> Unit,
+    onDragEnd: () -> Unit
 ) {
     var askInput by remember { mutableStateOf("") }
     var copiedRecently by remember { mutableStateOf(false) }
     val mainFocusRequester = remember { FocusRequester() }
     val askFocusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
+    val haptic = LocalHapticFeedback.current
+    val screenWidth = LocalConfiguration.current.screenWidthDp.dp
+    val targetWidth = if (screenWidth < 360.dp) {
+        (screenWidth - 12.dp).coerceAtLeast(280.dp)
+    } else {
+        (screenWidth - 20.dp).coerceIn(340.dp, 460.dp)
+    }
 
     val micBg by animateColorAsState(
         targetValue = if (state.isListening) Color(0xFFEF4444) else Color(0xFF232836),
@@ -698,264 +748,290 @@ private fun GeminiBottomOverlay(
     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
         Column(
             modifier = Modifier
-                .widthIn(min = 320.dp, max = 396.dp)
-                .padding(horizontal = 8.dp),
+                .width(targetWidth)
+                .widthIn(min = 280.dp, max = 460.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Top expandable full response / live status / ask_user card (above bottom bar)
-            if (state.askQuestion != null) {
+            // Brief locale toggle pill when long-pressing the mic button
+            state.localeNotice?.let { notice ->
                 Surface(
-                    shape = RoundedCornerShape(24.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xE6151821),
+                    border = BorderStroke(1.dp, Color(0x4438BDF8)),
+                    shadowElevation = 6.dp
+                ) {
+                    Text(
+                        text = notice,
+                        color = Color(0xFF38BDF8),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                    )
+                }
+            }
+
+            // Expandable Mini AI Chat Card above the bottom bar
+            val showChatCard = state.askQuestion != null || state.isRunningAgent || state.responseText != null
+            if (showChatCard) {
+                val borderColor = when {
+                    state.askQuestion != null -> Color(0x66F97316)
+                    state.responseIsError -> Color(0x66EF4444)
+                    else -> GlassBorder
+                }
+                Surface(
+                    shape = RoundedCornerShape(26.dp),
                     color = GlassSurface,
-                    border = BorderStroke(1.dp, Color(0x66F97316)),
-                    shadowElevation = 12.dp,
+                    border = BorderStroke(1.dp, borderColor),
+                    shadowElevation = 14.dp,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Box(
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(max = 200.dp)
-                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Text(
-                                text = state.askQuestion,
-                                color = Color(0xFFF8FAFC),
-                                fontSize = 14.sp,
-                                lineHeight = 20.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = {
-                                    askInput = ""
-                                    onAskReply("Evet")
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF22C55E)),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("Evet", fontSize = 12.sp)
+                            // Top right-aligned compact user command bubble
+                            val cmd = state.lastCommand?.trim().orEmpty()
+                            if (cmd.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(
+                                            topStart = 18.dp,
+                                            topEnd = 18.dp,
+                                            bottomStart = 18.dp,
+                                            bottomEnd = 6.dp
+                                        ),
+                                        color = UserBubbleBg,
+                                        modifier = Modifier.widthIn(max = targetWidth * 0.82f)
+                                    ) {
+                                        Text(
+                                            text = cmd,
+                                            color = Color(0xFFE2E8F0),
+                                            fontSize = 13.sp,
+                                            lineHeight = 18.sp,
+                                            maxLines = 3,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                        )
+                                    }
+                                }
                             }
-                            OutlinedButton(
-                                onClick = {
-                                    askInput = ""
-                                    onAskReply("Hayır")
-                                },
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("Hayır", fontSize = 12.sp, color = Color(0xFFFCA5A5))
-                            }
-                            Button(
-                                onClick = onEmergencyStop,
-                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))
-                            ) {
-                                Text("Durdur", fontSize = 12.sp)
-                            }
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(InputBg, RoundedCornerShape(16.dp))
-                                .pointerInput(Unit) {
-                                    awaitPointerEventScope {
-                                        while (true) {
-                                            val event = awaitPointerEvent(PointerEventPass.Initial)
-                                            if (event.changes.any { it.changedToDown() }) {
-                                                onRequestInputFocus {
-                                                    try {
-                                                        askFocusRequester.requestFocus()
-                                                        keyboardController?.show()
-                                                    } catch (_: Exception) {
+
+                            // Left-aligned RustDive live / confirmation / response area
+                            if (state.askQuestion != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 200.dp)
+                                        .verticalScroll(rememberScrollState())
+                                ) {
+                                    Text(
+                                        text = state.askQuestion,
+                                        color = Color(0xFFF8FAFC),
+                                        fontSize = 14.sp,
+                                        lineHeight = 20.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(
+                                        onClick = {
+                                            askInput = ""
+                                            onAskReply("Evet")
+                                        },
+                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF22C55E)),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Evet", fontSize = 12.sp)
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            askInput = ""
+                                            onAskReply("Hayır")
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Hayır", fontSize = 12.sp, color = Color(0xFFFCA5A5))
+                                    }
+                                    Button(
+                                        onClick = onEmergencyStop,
+                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))
+                                    ) {
+                                        Text("Durdur", fontSize = 12.sp)
+                                    }
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(InputBg, RoundedCornerShape(16.dp))
+                                        .pointerInput(Unit) {
+                                            awaitPointerEventScope {
+                                                while (true) {
+                                                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                                                    if (event.changes.any { it.changedToDown() }) {
+                                                        onRequestInputFocus {
+                                                            try {
+                                                                askFocusRequester.requestFocus()
+                                                                keyboardController?.show()
+                                                            } catch (_: Exception) {
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
+                                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                                ) {
+                                    BasicTextField(
+                                        value = askInput,
+                                        onValueChange = { askInput = it },
+                                        singleLine = true,
+                                        textStyle = TextStyle(color = Color.White, fontSize = 13.sp),
+                                        cursorBrush = SolidColor(AccentOrange),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .focusRequester(askFocusRequester)
+                                            .onFocusChanged { onFocusChanged(it.isFocused) },
+                                        decorationBox = { inner ->
+                                            if (askInput.isEmpty()) {
+                                                Text(
+                                                    text = "Özel yanıt yazın...",
+                                                    color = Color(0xFF7B8599),
+                                                    fontSize = 13.sp
+                                                )
+                                            }
+                                            inner()
+                                        }
+                                    )
+                                    Surface(
+                                        onClick = {
+                                            val r = askInput.trim()
+                                            askInput = ""
+                                            onAskReply(r)
+                                        },
+                                        shape = CircleShape,
+                                        color = Color(0xFF282E3E),
+                                        modifier = Modifier.size(30.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                                contentDescription = "Yanıtla",
+                                                tint = AccentOrange,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
                                     }
                                 }
-                                .padding(horizontal = 12.dp, vertical = 8.dp)
-                        ) {
-                            BasicTextField(
-                                value = askInput,
-                                onValueChange = { askInput = it },
-                                singleLine = true,
-                                textStyle = TextStyle(color = Color.White, fontSize = 13.sp),
-                                cursorBrush = SolidColor(AccentOrange),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .focusRequester(askFocusRequester)
-                                    .onFocusChanged { onFocusChanged(it.isFocused) },
-                                decorationBox = { inner ->
-                                    if (askInput.isEmpty()) {
-                                        Text(
-                                            text = "Özel yanıt yazın...",
-                                            color = Color(0xFF7B8599),
-                                            fontSize = 13.sp
-                                        )
-                                    }
-                                    inner()
+                            } else if (state.isRunningAgent) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .background(AccentOrange, CircleShape)
+                                    )
+                                    Text(
+                                        text = if (state.step > 0) {
+                                            "Adım ${state.step} · ${state.statusText}"
+                                        } else {
+                                            state.statusText
+                                        },
+                                        color = Color(0xFFF1F5F9),
+                                        fontSize = 14.sp,
+                                        lineHeight = 20.sp,
+                                        modifier = Modifier.weight(1f)
+                                    )
                                 }
-                            )
-                            Surface(
-                                onClick = {
-                                    val r = askInput.trim()
-                                    askInput = ""
-                                    onAskReply(r)
-                                },
-                                shape = CircleShape,
-                                color = Color(0xFF282E3E),
-                                modifier = Modifier.size(30.dp)
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Filled.Send,
-                                        contentDescription = "Yanıtla",
-                                        tint = AccentOrange,
-                                        modifier = Modifier.size(16.dp)
+                            } else if (state.responseText != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 72.dp, max = 320.dp)
+                                        .verticalScroll(rememberScrollState())
+                                ) {
+                                    Text(
+                                        text = state.responseText,
+                                        color = if (state.responseIsError) Color(0xFFFCA5A5) else Color(0xFFF1F5F9),
+                                        fontSize = 14.sp,
+                                        lineHeight = 21.sp
                                     )
                                 }
                             }
                         }
-                    }
-                }
-            } else if (state.isRunningAgent) {
-                Surface(
-                    shape = RoundedCornerShape(24.dp),
-                    color = GlassSurface,
-                    border = BorderStroke(1.dp, GlassBorder),
-                    shadowElevation = 12.dp,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Box(
+
+                        // Footer strip: live token badge (left) + Copy & Clear ONLY (right)
+                        val showFooter = state.askQuestion == null &&
+                            (state.usageBadge.isNotBlank() || (!state.isRunningAgent && state.responseText != null))
+                        if (showFooter) {
+                            HorizontalDivider(color = Color(0x18FFFFFF), thickness = 1.dp)
+                            Row(
                                 modifier = Modifier
-                                    .size(8.dp)
-                                    .background(AccentOrange, CircleShape)
-                            )
-                            Text(
-                                text = if (state.step > 0) {
-                                    "Adım ${state.step} · ${state.statusText}"
-                                } else {
-                                    state.statusText
-                                },
-                                color = Color(0xFFF1F5F9),
-                                fontSize = 13.sp,
-                                lineHeight = 18.sp,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Button(
-                                onClick = onEmergencyStop,
-                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444)),
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.height(34.dp)
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Stop,
-                                    contentDescription = "Durdur",
-                                    modifier = Modifier.size(15.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("Durdur", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                        if (state.usageBadge.isNotBlank()) {
-                            UsageBadgePill(
-                                badge = state.usageBadge,
-                                handledLocally = state.handledLocally
-                            )
-                        }
-                    }
-                }
-            } else if (state.responseText != null) {
-                val borderColor = if (state.responseIsError) Color(0x66EF4444) else GlassBorder
-                Surface(
-                    shape = RoundedCornerShape(24.dp),
-                    color = GlassSurface,
-                    border = BorderStroke(1.dp, borderColor),
-                    shadowElevation = 12.dp,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 64.dp, max = 280.dp)
-                                .verticalScroll(rememberScrollState())
-                                .padding(horizontal = 16.dp, vertical = 12.dp)
-                        ) {
-                            Text(
-                                text = state.responseText,
-                                color = if (state.responseIsError) Color(0xFFFCA5A5) else Color(0xFFF1F5F9),
-                                fontSize = 14.sp,
-                                lineHeight = 20.sp
-                            )
-                        }
-                        HorizontalDivider(color = Color(0x1AFFFFFF), thickness = 1.dp)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            if (state.usageBadge.isNotBlank()) {
-                                UsageBadgePill(
-                                    badge = state.usageBadge,
-                                    handledLocally = state.handledLocally
-                                )
-                            } else {
-                                Spacer(modifier = Modifier.width(1.dp))
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Surface(
-                                    onClick = {
-                                        onCopyResponse(state.responseText)
-                                        copiedRecently = true
-                                    },
-                                    shape = CircleShape,
-                                    color = Color(0xFF232836),
-                                    modifier = Modifier.size(32.dp)
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = if (copiedRecently) {
-                                                Icons.Filled.Check
-                                            } else {
-                                                Icons.Filled.ContentCopy
-                                            },
-                                            contentDescription = "Kopyala",
-                                            tint = if (copiedRecently) Color(0xFF4ADE80) else Color(0xFFCBD5E1),
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    }
+                                if (state.usageBadge.isNotBlank()) {
+                                    UsageBadgePill(
+                                        badge = state.usageBadge,
+                                        handledLocally = state.handledLocally
+                                    )
+                                } else {
+                                    Spacer(modifier = Modifier.width(1.dp))
                                 }
-                                Surface(
-                                    onClick = onDismissResponse,
-                                    shape = CircleShape,
-                                    color = Color(0xFF232836),
-                                    modifier = Modifier.size(32.dp)
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = Icons.Filled.Close,
-                                            contentDescription = "Yanıtı kapat",
-                                            tint = Color(0xFF94A3B8),
-                                            modifier = Modifier.size(16.dp)
-                                        )
+                                if (!state.isRunningAgent && state.responseText != null) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Surface(
+                                            onClick = {
+                                                onCopyResponse(state.responseText)
+                                                copiedRecently = true
+                                            },
+                                            shape = CircleShape,
+                                            color = Color(0xFF232836),
+                                            modifier = Modifier.size(32.dp)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                    imageVector = if (copiedRecently) {
+                                                        Icons.Filled.Check
+                                                    } else {
+                                                        Icons.Filled.ContentCopy
+                                                    },
+                                                    contentDescription = "Kopyala",
+                                                    tint = if (copiedRecently) Color(0xFF4ADE80) else Color(0xFFCBD5E1),
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        }
+                                        Surface(
+                                            onClick = onDismissResponse,
+                                            shape = CircleShape,
+                                            color = Color(0xFF232836),
+                                            modifier = Modifier.size(32.dp)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.Close,
+                                                    contentDescription = "Temizle",
+                                                    tint = Color(0xFF94A3B8),
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -964,24 +1040,28 @@ private fun GeminiBottomOverlay(
                 }
             }
 
-            // Bottom Gemini-style floating input bar
-            val sendEnabled = state.inputText.isNotBlank() && !state.isRunningAgent
+            // Wide bottom Gemini-style input bar (max 2 buttons on right: Smart Primary + Close)
+            val isTr = state.sttLocale == AppConfig.DEFAULT_STT_LOCALE
             Surface(
-                shape = RoundedCornerShape(28.dp),
+                shape = RoundedCornerShape(30.dp),
                 color = GlassSurface,
                 border = BorderStroke(1.dp, GlassBorder),
-                shadowElevation = 12.dp,
+                shadowElevation = 14.dp,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
-                    // Subtle top drag handle strip
+                    // Subtle drag handle: reposition or pull down >= 60dp at bottom to close
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(18.dp)
                             .pointerInput(Unit) {
-                                detectDragGestures { change, dragAmount ->
+                                detectDragGestures(
+                                    onDragStart = { onDragStart() },
+                                    onDragEnd = { onDragEnd() },
+                                    onDragCancel = { onDragEnd() }
+                                ) { change, dragAmount ->
                                     change.consume()
                                     onDrag(dragAmount.x, dragAmount.y)
                                 }
@@ -997,14 +1077,14 @@ private fun GeminiBottomOverlay(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 12.dp, end = 8.dp, top = 2.dp, bottom = 8.dp),
+                            .padding(start = 12.dp, end = 8.dp, top = 0.dp, bottom = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .background(InputBg, RoundedCornerShape(18.dp))
+                                .background(InputBg, RoundedCornerShape(20.dp))
                                 .pointerInput(Unit) {
                                     awaitPointerEventScope {
                                         while (true) {
@@ -1021,7 +1101,7 @@ private fun GeminiBottomOverlay(
                                         }
                                     }
                                 }
-                                .padding(horizontal = 12.dp, vertical = 9.dp)
+                                .padding(horizontal = 14.dp, vertical = 10.dp)
                         ) {
                             BasicTextField(
                                 value = state.inputText,
@@ -1038,9 +1118,13 @@ private fun GeminiBottomOverlay(
                                 decorationBox = { inner ->
                                     if (state.inputText.isEmpty()) {
                                         Text(
-                                            text = if (state.isListening) "Dinleniyor..." else "RustDive'a yaz...",
+                                            text = if (state.isListening) {
+                                                "Dinleniyor (${if (isTr) "TR" else "EN"})..."
+                                            } else {
+                                                "RustDive'a sor veya görev ver..."
+                                            },
                                             color = if (state.isListening) Color(0xFFFCA5A5) else Color(0xFF7B8599),
-                                            fontSize = 13.sp,
+                                            fontSize = 14.sp,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
@@ -1050,57 +1134,72 @@ private fun GeminiBottomOverlay(
                             )
                         }
 
-                        Surface(
-                            onClick = onToggleLocale,
-                            shape = RoundedCornerShape(10.dp),
-                            color = Color(0xFF232836)
-                        ) {
-                            Text(
-                                text = if (state.sttLocale == AppConfig.DEFAULT_STT_LOCALE) "TR" else "EN",
-                                color = Color(0xFF38BDF8),
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 7.dp)
-                            )
-                        }
-
-                        Surface(
-                            onClick = onMicClick,
-                            shape = CircleShape,
-                            color = micBg,
-                            modifier = Modifier.size(34.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Filled.Mic,
-                                    contentDescription = "Sesli komut",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(18.dp)
-                                )
+                        // Button 1: Single Smart Primary Action (40.dp circle)
+                        when {
+                            state.isRunningAgent -> {
+                                Surface(
+                                    onClick = onEmergencyStop,
+                                    shape = CircleShape,
+                                    color = Color(0xFFEF4444),
+                                    modifier = Modifier.size(40.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Stop,
+                                            contentDescription = "Durdur",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            state.inputText.isNotBlank() -> {
+                                Surface(
+                                    onClick = onSend,
+                                    shape = CircleShape,
+                                    color = AccentOrange,
+                                    modifier = Modifier.size(40.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.Send,
+                                            contentDescription = "Gönder",
+                                            tint = Color(0xFF0B0D12),
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            else -> {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clip(CircleShape)
+                                        .background(micBg)
+                                        .combinedClickable(
+                                            onClick = onMicClick,
+                                            onLongClick = {
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                onToggleLocale()
+                                            }
+                                        )
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Mic,
+                                        contentDescription = "Sesli komut (uzun bas: dil)",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
                             }
                         }
 
-                        Surface(
-                            onClick = onSend,
-                            enabled = sendEnabled,
-                            shape = CircleShape,
-                            color = if (sendEnabled) AccentOrange else Color(0xFF232836),
-                            modifier = Modifier.size(34.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.Send,
-                                    contentDescription = "Gönder",
-                                    tint = if (sendEnabled) Color(0xFF0B0F14) else Color(0xFF64748B),
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                        }
-
+                        // Button 2: Subtle Close (X) button (34.dp translucent circle)
                         Surface(
                             onClick = onClose,
                             shape = CircleShape,
-                            color = Color(0xFF232836),
+                            color = Color(0x1AFFFFFF),
                             modifier = Modifier.size(34.dp)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
