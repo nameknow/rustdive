@@ -33,6 +33,8 @@ pub struct ProviderConfig {
     pub max_steps: usize,
     #[serde(default)]
     pub base_url: Option<String>,
+    #[serde(default)]
+    pub installed_apps: Vec<(String, String)>,
 }
 
 impl ProviderConfig {
@@ -43,6 +45,7 @@ impl ProviderConfig {
             model_id: model_id.into(),
             max_steps: DEFAULT_MAX_STEPS,
             base_url: None,
+            installed_apps: Vec::new(),
         }
     }
 
@@ -124,5 +127,25 @@ mod tests {
 
         let high = ProviderConfig { max_steps: 999, ..cfg };
         assert_eq!(high.normalized_max_steps(), MAX_MAX_STEPS);
+    }
+
+    #[test]
+    fn installed_apps_serde_defaults_empty_and_parses_pairs() {
+        let bare = r#"{"provider":"gemini","api_key":"k","model_id":"gemini-2.5-flash-lite"}"#;
+        let cfg_bare: ProviderConfig = serde_json::from_str(bare).unwrap();
+        assert!(cfg_bare.installed_apps.is_empty());
+
+        let with_apps = r#"{
+            "provider":"gemini",
+            "api_key":"k",
+            "model_id":"gemini-2.5-flash-lite",
+            "installed_apps":[["Garanti BBVA","com.garanti.cepsubes"],["e-Devlet","tr.gov.turkiye.edevlet.kapisi"]]
+        }"#;
+        let cfg_apps: ProviderConfig = serde_json::from_str(with_apps).unwrap();
+        assert_eq!(cfg_apps.installed_apps.len(), 2);
+        assert_eq!(
+            cfg_apps.installed_apps[0],
+            ("Garanti BBVA".to_string(), "com.garanti.cepsubes".to_string())
+        );
     }
 }

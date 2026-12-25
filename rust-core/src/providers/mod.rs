@@ -51,11 +51,18 @@ pub enum Message {
     ToolResults(Vec<ToolResultMessage>),
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LlmResponse {
     pub text: Option<String>,
     pub reasoning_content: Option<String>,
     pub tool_calls: Vec<ToolCall>,
+    pub usage: TokenUsage,
 }
 
 #[derive(Debug, Error)]

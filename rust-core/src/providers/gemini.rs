@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use crate::config::ProviderConfig;
 use crate::providers::{
-    map_http_error, LlmProvider, LlmResponse, Message, ProviderError, ToolCall,
+    map_http_error, LlmProvider, LlmResponse, Message, ProviderError, TokenUsage, ToolCall,
 };
 use crate::tools::ToolDefinition;
 
@@ -214,10 +214,25 @@ impl GeminiProvider {
             Some(text_parts.join("\n"))
         };
 
+        let usage = body
+            .get("usageMetadata")
+            .map(|meta| TokenUsage {
+                input_tokens: meta
+                    .get("promptTokenCount")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                output_tokens: meta
+                    .get("candidatesTokenCount")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            })
+            .unwrap_or_default();
+
         Ok(LlmResponse {
             text,
             reasoning_content: None,
             tool_calls,
+            usage,
         })
     }
 }
@@ -373,5 +388,37 @@ mod tests {
         assert_eq!(res.tool_calls.len(), 1);
         assert_eq!(res.tool_calls[0].name, "open_app");
         assert_eq!(res.tool_calls[0].thought_signature.as_deref(), Some("ts-1"));
+        assert_eq!(res.usage, TokenUsage::default());
+    }
+
+    #[test]
+    fn parses_usage_metadata_and_defaults_to_zero() {
+        let with_usage = json!({
+            "candidates": [{
+                "content": { "parts": [{ "text": "Tamamlandı." }] }
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 1200,
+                "candidatesTokenCount": 140
+            }
+        });
+        let parsed = GeminiProvider::parse_response_body(&with_usage).unwrap();
+        assert_eq!(
+            parsed.usage,
+            TokenUsage {
+                input_tokens: 1200,
+                output_tokens: 140
+            }
+        );
+
+        let missing = json!({
+            "candidates": [{
+                "content": { "parts": [{ "text": "Ok" }] }
+            }]
+        });
+        assert_eq!(
+            GeminiProvider::parse_response_body(&missing).unwrap().usage,
+            TokenUsage::default()
+        );
     }
 }

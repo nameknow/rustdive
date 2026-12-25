@@ -3,7 +3,13 @@ pub mod direct_tap;
 pub mod play_store;
 pub mod system_control;
 
-use crate::bridge::{DeviceExecutor, StatusCallback};
+use std::time::{Duration, Instant};
+
+use crate::bridge::{CancelHandle, DeviceExecutor, StatusCallback};
+use crate::xml_pruner::{prune_xml, PrunedUiTree};
+
+pub const UI_STABLE_POLL_INTERVAL_MS: u64 = 300;
+pub const UI_STABLE_MAX_WAIT_MS: u64 = 3600;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkillOutcome {
@@ -11,6 +17,12 @@ pub enum SkillOutcome {
     Handled(String),
     /// Could not be fully handled locally; pass to LLM with an optional short hint.
     PassToLlm(Option<String>),
+}
+
+pub struct SkillContext<'a> {
+    pub foreground: &'a str,
+    pub cancel: &'a CancelHandle,
+    pub installed_apps: &'a [(String, String)],
 }
 
 /// Extensible local skill contract.
@@ -25,6 +37,166 @@ pub trait Skill: Send + Sync {
         executor: &dyn DeviceExecutor,
         callback: &dyn StatusCallback,
     ) -> SkillOutcome;
+
+    fn execute_with_context(
+        &self,
+        command: &str,
+        _ctx: &SkillContext<'_>,
+        executor: &dyn DeviceExecutor,
+        callback: &dyn StatusCallback,
+    ) -> SkillOutcome {
+        self.execute(command, executor, callback)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StableUiResult {
+    pub raw_xml: Option<String>,
+    pub pruned: Option<PrunedUiTree>,
+    pub matched_hint: bool,
+    pub stabilized: bool,
+    pub cancelled: bool,
+    pub polls: usize,
+}
+
+pub fn sleep_cancellable_blocking(cancel: &CancelHandle, ms: u64) -> bool {
+    let mut remaining = ms;
+    while remaining > 0 {
+        if cancel.is_cancelled() {
+            return true;
+        }
+        let chunk = remaining.min(25);
+        std::thread::sleep(Duration::from_millis(chunk));
+        remaining = remaining.saturating_sub(chunk);
+    }
+    cancel.is_cancelled()
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn matches_any_hint(pruned: &PrunedUiTree, hints_lower: &[String]) -> bool {
+    if hints_lower.is_empty() {
+        return false;
+    }
+    pruned.elements.iter().any(|el| {
+        let lbl = turkish_lower(&el.label);
+        hints_lower.iter().any(|h| lbl == *h || lbl.contains(h.as_str()))
+    })
+}
+
+/// Polls `dump_ui_xml` -> `prune_xml` every 300ms (capped at 3600ms) until either
+/// a `target_hints` label appears on screen, two consecutive reads share the same
+/// element count & content hash, or `cancel` is triggered.
+pub fn wait_until_ui_stable(
+    executor: &dyn DeviceExecutor,
+    cancel: &CancelHandle,
+    max_wait_ms: u64,
+    target_hints: &[&str],
+) -> StableUiResult {
+    wait_until_ui_stable_with_interval(
+        executor,
+        cancel,
+        max_wait_ms,
+        UI_STABLE_POLL_INTERVAL_MS,
+        target_hints,
+    )
+}
+
+pub fn wait_until_ui_stable_with_interval(
+    executor: &dyn DeviceExecutor,
+    cancel: &CancelHandle,
+    max_wait_ms: u64,
+    poll_interval_ms: u64,
+    target_hints: &[&str],
+) -> StableUiResult {
+    let capped_max = max_wait_ms.min(UI_STABLE_MAX_WAIT_MS);
+    let hints_lower: Vec<String> = target_hints
+        .iter()
+        .map(|h| turkish_lower(h.trim()))
+        .filter(|h| !h.is_empty())
+        .collect();
+
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(capped_max);
+    let mut last_sig: Option<(usize, u64)> = None;
+    let mut last_raw: Option<String> = None;
+    let mut last_pruned: Option<PrunedUiTree> = None;
+    let mut polls = 0usize;
+
+    loop {
+        if cancel.is_cancelled() {
+            return StableUiResult {
+                raw_xml: last_raw,
+                pruned: last_pruned,
+                matched_hint: false,
+                stabilized: false,
+                cancelled: true,
+                polls,
+            };
+        }
+
+        polls += 1;
+        if let Ok(raw) = executor.dump_ui_xml() {
+            if let Ok(pruned) = prune_xml(&raw) {
+                let sig = (pruned.element_count, fnv1a_64(pruned.text.as_bytes()));
+                let hint_hit = matches_any_hint(&pruned, &hints_lower);
+                let stable = last_sig == Some(sig);
+                last_sig = Some(sig);
+                last_raw = Some(raw);
+                last_pruned = Some(pruned);
+
+                if hint_hit || stable {
+                    return StableUiResult {
+                        raw_xml: last_raw,
+                        pruned: last_pruned,
+                        matched_hint: hint_hit,
+                        stabilized: stable,
+                        cancelled: false,
+                        polls,
+                    };
+                }
+            } else {
+                last_raw = Some(raw);
+            }
+        }
+
+        if capped_max == 0 || Instant::now() >= deadline {
+            break;
+        }
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64;
+        let wait_ms = remaining.min(poll_interval_ms);
+        if wait_ms == 0 {
+            break;
+        }
+        if sleep_cancellable_blocking(cancel, wait_ms) {
+            return StableUiResult {
+                raw_xml: last_raw,
+                pruned: last_pruned,
+                matched_hint: false,
+                stabilized: false,
+                cancelled: true,
+                polls,
+            };
+        }
+    }
+
+    StableUiResult {
+        raw_xml: last_raw,
+        pruned: last_pruned,
+        matched_hint: false,
+        stabilized: false,
+        cancelled: false,
+        polls,
+    }
 }
 
 /// Turkish-aware lowercasing (maps `İ -> i`, `I -> ı`, strips stray U+0307 combining dot).
@@ -283,4 +455,139 @@ pub fn resolve_known_package(raw_name: &str) -> Option<&'static str> {
     let cleaned = strip_turkish_accusative_for_app(raw_name);
     let folded = turkish_ascii_fold(&cleaned);
     lookup_known_exact(&folded)
+}
+
+fn app_name_candidates(raw_name: &str) -> Vec<String> {
+    let base = strip_turkish_accusative_for_app(raw_name);
+    let mut cands = Vec::new();
+    let push_unique = |list: &mut Vec<String>, s: String| {
+        let trimmed = s.trim().to_string();
+        if !trimmed.is_empty() && !list.iter().any(|x| x == &trimmed) {
+            list.push(trimmed);
+        }
+    };
+
+    push_unique(&mut cands, base.clone());
+    let low = turkish_lower(&base);
+    push_unique(&mut cands, low.clone());
+
+    for suf in [
+        "yi", "yu", "yı", "yü", "ni", "nu", "nı", "nü", "ya", "ye", "i", "u", "ı", "ü",
+    ] {
+        if let Some(stem) = low.strip_suffix(suf) {
+            if stem.chars().count() >= 3 {
+                push_unique(&mut cands, stem.to_string());
+            }
+        }
+    }
+    cands
+}
+
+/// Resolves an app name against the device's dynamic launcher app list (`(label, package)`).
+/// Runs Turkish case-insensitive exact, folded exact, package exact, prefix, and unique substring matching.
+pub fn resolve_installed_package<'a>(
+    raw_name: &str,
+    installed_apps: &'a [(String, String)],
+) -> Option<&'a str> {
+    if installed_apps.is_empty() {
+        return None;
+    }
+
+    let cands = app_name_candidates(raw_name);
+    let cand_pairs: Vec<(String, String)> = cands
+        .iter()
+        .map(|c| (turkish_lower(c), turkish_ascii_fold(c)))
+        .collect();
+
+    // 1) Exact Turkish lower match on label.
+    for (c_tr, _) in &cand_pairs {
+        if let Some((_, pkg)) = installed_apps
+            .iter()
+            .find(|(label, _)| turkish_lower(label.trim()) == *c_tr)
+        {
+            return Some(pkg.as_str());
+        }
+    }
+
+    // 2) Exact ASCII-folded match on label.
+    for (_, c_fold) in &cand_pairs {
+        if let Some((_, pkg)) = installed_apps
+            .iter()
+            .find(|(label, _)| turkish_ascii_fold(label.trim()) == *c_fold)
+        {
+            return Some(pkg.as_str());
+        }
+    }
+
+    // 3) Exact package name match.
+    for c in &cands {
+        if let Some((_, pkg)) = installed_apps
+            .iter()
+            .find(|(_, pkg)| pkg.eq_ignore_ascii_case(c))
+        {
+            return Some(pkg.as_str());
+        }
+    }
+
+    // 4) Prefix / first-word match on folded label (prefer shortest label).
+    for (_, c_fold) in &cand_pairs {
+        if c_fold.len() < 3 {
+            continue;
+        }
+        let prefix = format!("{c_fold} ");
+        let mut matches: Vec<(&str, usize)> = installed_apps
+            .iter()
+            .filter_map(|(label, pkg)| {
+                let lf = turkish_ascii_fold(label.trim());
+                let first_word = lf.split_whitespace().next().unwrap_or("");
+                if lf.starts_with(&prefix) || first_word == c_fold {
+                    Some((pkg.as_str(), lf.len()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !matches.is_empty() {
+            matches.sort_by_key(|&(_, len)| len);
+            return Some(matches[0].0);
+        }
+    }
+
+    // 5) Substring match on folded label (only when query >= 3 chars; prefer starts_with or shortest unique).
+    for (_, c_fold) in &cand_pairs {
+        if c_fold.len() < 3 {
+            continue;
+        }
+        let mut matches: Vec<(&str, bool, usize)> = installed_apps
+            .iter()
+            .filter_map(|(label, pkg)| {
+                let lf = turkish_ascii_fold(label.trim());
+                if lf.contains(c_fold.as_str()) {
+                    Some((pkg.as_str(), lf.starts_with(c_fold.as_str()), lf.len()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if matches.len() == 1 {
+            return Some(matches[0].0);
+        }
+        let prefix_hits: Vec<(&str, bool, usize)> =
+            matches.iter().copied().filter(|m| m.1).collect();
+        if !prefix_hits.is_empty() {
+            matches = prefix_hits;
+            matches.sort_by_key(|m| m.2);
+            return Some(matches[0].0);
+        }
+    }
+
+    None
+}
+
+/// Resolves an app name checking dynamic `installed_apps` FIRST, then falling back to `KNOWN_PACKAGES`.
+pub fn resolve_app_package(raw_name: &str, installed_apps: &[(String, String)]) -> Option<String> {
+    if let Some(pkg) = resolve_installed_package(raw_name, installed_apps) {
+        return Some(pkg.to_string());
+    }
+    resolve_known_package(raw_name).map(ToString::to_string)
 }

@@ -16,8 +16,9 @@ use serde_json::json;
 use tokio::runtime::Runtime;
 
 use crate::agent::AgentRunner;
-use crate::bridge::{CancelHandle, DeviceExecutor, StatusCallback};
+use crate::bridge::{CancelHandle, DeviceExecutor, RunMetrics, StatusCallback};
 use crate::config::ProviderConfig;
+use crate::local_engine::LocalDecisionEngine;
 use crate::providers::build_provider;
 use crate::xml_pruner::prune_xml;
 
@@ -253,6 +254,28 @@ impl StatusCallback for JniStatusCallback {
         }
     }
 
+    fn on_usage(&self, metrics: RunMetrics) {
+        if let Ok(mut env) = self.jvm.attach_current_thread() {
+            let _ = env.with_local_frame(16, |env| -> Result<(), JniErr> {
+                let badge_s = env.new_string(metrics.format_badge())?;
+                let _ = env.call_method(
+                    self.obj.as_obj(),
+                    "onUsage",
+                    "(IJJZLjava/lang/String;)V",
+                    &[
+                        JValue::Int(metrics.api_requests as i32),
+                        JValue::Long(metrics.input_tokens as i64),
+                        JValue::Long(metrics.output_tokens as i64),
+                        JValue::Bool(if metrics.handled_locally { 1 } else { 0 }),
+                        JValue::Object(&badge_s),
+                    ],
+                );
+                let _ = take_java_exception(env);
+                Ok(())
+            });
+        }
+    }
+
     fn on_finished(&self, summary: &str) {
         if let Ok(mut env) = self.jvm.attach_current_thread() {
             let _ = env.with_local_frame(16, |env| -> Result<(), JniErr> {
@@ -426,18 +449,42 @@ pub extern "system" fn Java_com_rustdive_app_RustBridge_nativeRunAgent(
     }
 
     let max_steps = cfg.normalized_max_steps();
-    let result = runtime().block_on(async move {
-        let mut runner = AgentRunner::new(provider, executor, callback, cancel, max_steps);
-        runner.run(&cmd_str).await
+    let installed_apps = cfg.installed_apps.clone();
+    let (result, metrics) = runtime().block_on(async move {
+        let engine = LocalDecisionEngine::with_installed_apps(installed_apps);
+        let mut runner =
+            AgentRunner::with_local_engine(provider, executor, callback, cancel, max_steps, engine);
+        let res = runner.run(&cmd_str).await;
+        let metrics = runner.metrics();
+        (res, metrics)
     });
 
     if let Ok(mut guard) = active_cancel_slot().lock() {
         *guard = None;
     }
 
+    let badge = metrics.format_badge();
     let out = match result {
-        Ok(summary) => json!({ "ok": true, "summary": summary }).to_string(),
-        Err(error) => json!({ "ok": false, "error": error }).to_string(),
+        Ok(summary) => json!({
+            "ok": true,
+            "summary": summary,
+            "api_requests": metrics.api_requests,
+            "input_tokens": metrics.input_tokens,
+            "output_tokens": metrics.output_tokens,
+            "handled_locally": metrics.handled_locally,
+            "usage_badge": badge
+        })
+        .to_string(),
+        Err(error) => json!({
+            "ok": false,
+            "error": error,
+            "api_requests": metrics.api_requests,
+            "input_tokens": metrics.input_tokens,
+            "output_tokens": metrics.output_tokens,
+            "handled_locally": metrics.handled_locally,
+            "usage_badge": badge
+        })
+        .to_string(),
     };
     to_jstring(&mut env, &out)
 }

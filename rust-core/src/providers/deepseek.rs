@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use crate::config::ProviderConfig;
 use crate::providers::{
-    map_http_error, LlmProvider, LlmResponse, Message, ProviderError, ToolCall,
+    map_http_error, LlmProvider, LlmResponse, Message, ProviderError, TokenUsage, ToolCall,
 };
 use crate::tools::ToolDefinition;
 
@@ -222,10 +222,22 @@ impl DeepSeekProvider {
             }
         }
 
+        let usage = body
+            .get("usage")
+            .map(|u| TokenUsage {
+                input_tokens: u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
+                output_tokens: u
+                    .get("completion_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            })
+            .unwrap_or_default();
+
         Ok(LlmResponse {
             text,
             reasoning_content,
             tool_calls,
+            usage,
         })
     }
 }
@@ -365,5 +377,37 @@ mod tests {
         assert_eq!(res.reasoning_content.as_deref(), Some("Önce uygulamayı aç."));
         assert_eq!(res.tool_calls.len(), 1);
         assert_eq!(res.tool_calls[0].name, "batch_actions");
+        assert_eq!(res.usage, TokenUsage::default());
+    }
+
+    #[test]
+    fn parses_usage_and_defaults_to_zero() {
+        let with_usage = json!({
+            "choices": [{
+                "message": { "role": "assistant", "content": "Bitti" }
+            }],
+            "usage": {
+                "prompt_tokens": 980,
+                "completion_tokens": 45
+            }
+        });
+        let parsed = DeepSeekProvider::parse_response_body(&with_usage).unwrap();
+        assert_eq!(
+            parsed.usage,
+            TokenUsage {
+                input_tokens: 980,
+                output_tokens: 45
+            }
+        );
+
+        let missing = json!({
+            "choices": [{
+                "message": { "role": "assistant", "content": "Ok" }
+            }]
+        });
+        assert_eq!(
+            DeepSeekProvider::parse_response_body(&missing).unwrap().usage,
+            TokenUsage::default()
+        );
     }
 }

@@ -1,12 +1,12 @@
 use std::time::Duration;
 
-use crate::bridge::{DeviceExecutor, StatusCallback};
+use crate::bridge::{CancelHandle, DeviceExecutor, StatusCallback};
 use crate::skills::{
     is_compound_command, normalize_command, percent_encode_query, resolve_known_package,
     shell_escape_single_quoted, strip_turkish_accusative_for_app, turkish_ascii_fold,
-    turkish_lower, Skill, SkillOutcome,
+    turkish_lower, wait_until_ui_stable_with_interval, Skill, SkillContext, SkillOutcome,
+    UI_STABLE_MAX_WAIT_MS, UI_STABLE_POLL_INTERVAL_MS,
 };
-use crate::xml_pruner::prune_xml;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PlayStoreIntent {
@@ -41,9 +41,53 @@ fn strip_store_prefixes(s: &str) -> String {
     cur
 }
 
+fn is_play_store_compound(norm: &str) -> bool {
+    if !is_compound_command(norm) {
+        return false;
+    }
+    let padded = format!(" {norm} ");
+    const HARD_CONNECTORS: &[&str] = &[
+        " sonra ",
+        " ardından ",
+        " ardindan ",
+        " daha sonra ",
+        " açıp ",
+        " acip ",
+        " girip ",
+        " kapatıp ",
+        " kapatip ",
+        " tıklayıp ",
+        " tiklayip ",
+        " basıp ",
+        " basip ",
+        " yazıp ",
+        " yazip ",
+        " and then ",
+        " then ",
+    ];
+    if HARD_CONNECTORS.iter().any(|c| padded.contains(c)) || norm.contains(',') {
+        return true;
+    }
+    if let Some((before_ve, _after_ve)) = padded.split_once(" ve ") {
+        let before_fold = turkish_ascii_fold(before_ve.trim());
+        const ACTION_ENDINGS: &[&str] = &[
+            "ac", "kapat", "durdur", "baslat", "tikla", "bas", "dokun", "sec", "git", "don",
+            "kaydir", "kis", "sustur", "artir", "arttir", "yukselt", "indir", "yukle", "kur",
+            "yaz", "ara", "arat", "al", "cek", "open", "close", "tap", "click", "press", "type",
+            "search", "download", "install",
+        ];
+        let last_word = before_fold.split_whitespace().last().unwrap_or("");
+        if ACTION_ENDINGS.contains(&last_word) {
+            return true;
+        }
+        return false;
+    }
+    true
+}
+
 fn parse_play_store_intent(command: &str) -> Option<PlayStoreIntent> {
     let norm = normalize_command(command);
-    if norm.is_empty() || is_compound_command(&norm) {
+    if norm.is_empty() || is_play_store_compound(&norm) {
         return None;
     }
 
@@ -137,39 +181,34 @@ fn is_already_installed_markers(labels: &[String]) -> bool {
 }
 
 pub struct PlayStoreSkill {
-    wait_duration: Duration,
+    max_wait_ms: u64,
+    poll_interval_ms: u64,
 }
 
 impl PlayStoreSkill {
     pub fn new() -> Self {
         Self {
-            wait_duration: Duration::from_millis(1800),
+            max_wait_ms: UI_STABLE_MAX_WAIT_MS,
+            poll_interval_ms: UI_STABLE_POLL_INTERVAL_MS,
         }
     }
 
     pub fn with_wait(wait_duration: Duration) -> Self {
-        Self { wait_duration }
-    }
-}
-
-impl Default for PlayStoreSkill {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Skill for PlayStoreSkill {
-    fn name(&self) -> &'static str {
-        "play_store"
+        let ms = (wait_duration.as_millis() as u64).min(UI_STABLE_MAX_WAIT_MS);
+        Self {
+            max_wait_ms: ms,
+            poll_interval_ms: if ms == 0 {
+                0
+            } else {
+                UI_STABLE_POLL_INTERVAL_MS.min(ms)
+            },
+        }
     }
 
-    fn can_handle(&self, command: &str, _foreground: &str) -> bool {
-        parse_play_store_intent(command).is_some()
-    }
-
-    fn execute(
+    fn execute_inner(
         &self,
         command: &str,
+        cancel: &CancelHandle,
         executor: &dyn DeviceExecutor,
         callback: &dyn StatusCallback,
     ) -> SkillOutcome {
@@ -203,29 +242,23 @@ impl Skill for PlayStoreSkill {
             ));
         }
 
-        if !self.wait_duration.is_zero() {
-            std::thread::sleep(self.wait_duration);
+        callback.on_status(0, "skill", "Yükle butonu bekleniyor...");
+        let stable = wait_until_ui_stable_with_interval(
+            executor,
+            cancel,
+            self.max_wait_ms,
+            self.poll_interval_ms,
+            &["Yükle", "Install", "Ücretsiz yükle", "Kaldır", "Uninstall"],
+        );
+        if stable.cancelled {
+            return SkillOutcome::PassToLlm(None);
         }
 
-        callback.on_status(0, "skill", "Yükle butonu kontrol ediliyor...");
-        let xml = match executor.dump_ui_xml() {
-            Ok(x) => x,
-            Err(_) => {
-                return SkillOutcome::PassToLlm(Some(format!(
-                    "Play Store '{}' için açıldı; get_ui_tree ile Yükle/Install butonunu bulup tıkla.",
-                    intent.query
-                )));
-            }
-        };
-
-        let pruned = match prune_xml(&xml) {
-            Ok(p) => p,
-            Err(_) => {
-                return SkillOutcome::PassToLlm(Some(format!(
-                    "Play Store '{}' için açıldı; doğru uygulamayı seçip Yükle butonuna bas.",
-                    intent.query
-                )));
-            }
+        let Some(pruned) = stable.pruned else {
+            return SkillOutcome::PassToLlm(Some(format!(
+                "Play Store '{}' için açıldı; get_ui_tree ile Yükle/Install butonunu bulup tıkla.",
+                intent.query
+            )));
         };
 
         let install_buttons: Vec<_> = pruned
@@ -263,5 +296,40 @@ impl Skill for PlayStoreSkill {
             intent.query,
             install_buttons.len()
         )))
+    }
+}
+
+impl Default for PlayStoreSkill {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Skill for PlayStoreSkill {
+    fn name(&self) -> &'static str {
+        "play_store"
+    }
+
+    fn can_handle(&self, command: &str, _foreground: &str) -> bool {
+        parse_play_store_intent(command).is_some()
+    }
+
+    fn execute(
+        &self,
+        command: &str,
+        executor: &dyn DeviceExecutor,
+        callback: &dyn StatusCallback,
+    ) -> SkillOutcome {
+        self.execute_inner(command, &CancelHandle::new(), executor, callback)
+    }
+
+    fn execute_with_context(
+        &self,
+        command: &str,
+        ctx: &SkillContext<'_>,
+        executor: &dyn DeviceExecutor,
+        callback: &dyn StatusCallback,
+    ) -> SkillOutcome {
+        self.execute_inner(command, ctx.cancel, executor, callback)
     }
 }

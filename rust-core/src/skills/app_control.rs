@@ -1,7 +1,9 @@
+use std::sync::Arc;
+
 use crate::bridge::{DeviceExecutor, StatusCallback};
 use crate::skills::{
-    is_compound_command, normalize_command, resolve_known_package, shell_escape_single_quoted,
-    strip_turkish_accusative_for_app, turkish_ascii_fold, Skill, SkillOutcome,
+    is_compound_command, normalize_command, resolve_app_package, shell_escape_single_quoted,
+    strip_turkish_accusative_for_app, turkish_ascii_fold, Skill, SkillContext, SkillOutcome,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,20 +138,25 @@ fn looks_like_package(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
 }
 
-pub struct AppControlSkill;
+pub struct AppControlSkill {
+    installed_apps: Arc<Vec<(String, String)>>,
+}
 
-impl Skill for AppControlSkill {
-    fn name(&self) -> &'static str {
-        "app_control"
+impl AppControlSkill {
+    pub fn new() -> Self {
+        Self {
+            installed_apps: Arc::new(Vec::new()),
+        }
     }
 
-    fn can_handle(&self, command: &str, _foreground: &str) -> bool {
-        parse_intent(command).is_some()
+    pub fn with_installed_apps(installed_apps: Arc<Vec<(String, String)>>) -> Self {
+        Self { installed_apps }
     }
 
-    fn execute(
+    fn execute_inner(
         &self,
         command: &str,
+        installed_apps: &[(String, String)],
         executor: &dyn DeviceExecutor,
         callback: &dyn StatusCallback,
     ) -> SkillOutcome {
@@ -157,11 +164,16 @@ impl Skill for AppControlSkill {
             return SkillOutcome::PassToLlm(None);
         };
 
+        let apps_slice = if !installed_apps.is_empty() {
+            installed_apps
+        } else {
+            self.installed_apps.as_slice()
+        };
+
         match intent {
             AppIntent::Open(raw_target) => {
                 let cleaned = strip_turkish_accusative_for_app(&raw_target);
-                let target_arg = resolve_known_package(&cleaned)
-                    .map(ToString::to_string)
+                let target_arg = resolve_app_package(&cleaned, apps_slice)
                     .unwrap_or_else(|| cleaned.clone());
 
                 callback.on_status(0, "skill", &format!("Açılıyor: {cleaned}"));
@@ -174,8 +186,8 @@ impl Skill for AppControlSkill {
             }
             AppIntent::Close(raw_target) => {
                 let cleaned = strip_turkish_accusative_for_app(&raw_target);
-                let pkg = if let Some(known) = resolve_known_package(&cleaned) {
-                    Some(known.to_string())
+                let pkg = if let Some(resolved) = resolve_app_package(&cleaned, apps_slice) {
+                    Some(resolved)
                 } else if looks_like_package(&cleaned) {
                     Some(cleaned.clone())
                 } else {
@@ -242,5 +254,40 @@ impl Skill for AppControlSkill {
                 }
             }
         }
+    }
+}
+
+impl Default for AppControlSkill {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Skill for AppControlSkill {
+    fn name(&self) -> &'static str {
+        "app_control"
+    }
+
+    fn can_handle(&self, command: &str, _foreground: &str) -> bool {
+        parse_intent(command).is_some()
+    }
+
+    fn execute(
+        &self,
+        command: &str,
+        executor: &dyn DeviceExecutor,
+        callback: &dyn StatusCallback,
+    ) -> SkillOutcome {
+        self.execute_inner(command, self.installed_apps.as_slice(), executor, callback)
+    }
+
+    fn execute_with_context(
+        &self,
+        command: &str,
+        ctx: &SkillContext<'_>,
+        executor: &dyn DeviceExecutor,
+        callback: &dyn StatusCallback,
+    ) -> SkillOutcome {
+        self.execute_inner(command, ctx.installed_apps, executor, callback)
     }
 }

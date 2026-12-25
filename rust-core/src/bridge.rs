@@ -1,6 +1,60 @@
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Notify;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunMetrics {
+    pub api_requests: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub handled_locally: bool,
+}
+
+impl RunMetrics {
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+
+    pub fn format_badge(&self) -> String {
+        if self.handled_locally && self.api_requests == 0 {
+            "0 token · Yerel".to_string()
+        } else {
+            format!(
+                "{} istek · {} in / {} out",
+                self.api_requests,
+                format_compact_count(self.input_tokens),
+                format_compact_count(self.output_tokens)
+            )
+        }
+    }
+}
+
+pub fn format_compact_count(n: u64) -> String {
+    if n < 1_000 {
+        n.to_string()
+    } else if n < 1_000_000 {
+        let tenths = (n + 50) / 100;
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        if whole >= 1_000 {
+            "1M".to_string()
+        } else if frac == 0 {
+            format!("{whole}K")
+        } else {
+            format!("{whole}.{frac}K")
+        }
+    } else {
+        let tenths = (n + 50_000) / 100_000;
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        if frac == 0 {
+            format!("{whole}M")
+        } else {
+            format!("{whole}.{frac}M")
+        }
+    }
+}
 
 pub trait DeviceExecutor: Send + Sync {
     fn get_foreground_app(&self) -> Result<String, String>;
@@ -18,6 +72,7 @@ pub trait DeviceExecutor: Send + Sync {
 
 pub trait StatusCallback: Send + Sync {
     fn on_status(&self, step: u32, phase: &str, message: &str);
+    fn on_usage(&self, _metrics: RunMetrics) {}
     fn on_finished(&self, summary: &str);
     fn on_error(&self, error: &str);
 }

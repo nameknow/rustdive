@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -217,10 +219,26 @@ pub fn parse_action_call(name: &str, args: &Value) -> Result<ActionCall, String>
     }
 }
 
+/// Recursively sorts JSON object keys using `BTreeMap` so serialized tool schemas are
+/// byte-identical across calls regardless of map implementation or feature flags.
+pub fn canonicalize_value(val: Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let sorted: BTreeMap<String, Value> = map
+                .into_iter()
+                .map(|(k, v)| (k, canonicalize_value(v)))
+                .collect();
+            Value::Object(sorted.into_iter().collect())
+        }
+        Value::Array(arr) => Value::Array(arr.into_iter().map(canonicalize_value).collect()),
+        other => other,
+    }
+}
+
 /// Returns all 14 ultra-compact Gemini/OpenAI-compatible tool definitions
-/// (>50% smaller total serialized JSON bytes vs v1's 4573 bytes).
+/// (>50% smaller total serialized JSON bytes vs v1's 4573 bytes) with deterministic key order.
 pub fn all_tool_definitions() -> Vec<ToolDefinition> {
-    vec![
+    let mut defs = vec![
         ToolDefinition {
             name: "get_ui_tree",
             description: "UI [id]",
@@ -364,7 +382,12 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                 "required": ["summary"]
             }),
         },
-    ]
+    ];
+    for def in &mut defs {
+        let taken = std::mem::take(&mut def.parameters);
+        def.parameters = canonicalize_value(taken);
+    }
+    defs
 }
 
 #[cfg(test)]
@@ -448,5 +471,43 @@ mod tests {
         assert_eq!(map_key_to_keycode("RECENTS").unwrap(), 187);
         assert_eq!(map_key_to_keycode("PASTE").unwrap(), 279);
         assert!(map_key_to_keycode("UNKNOWN_KEY").is_err());
+    }
+
+    #[test]
+    fn tool_schemas_and_provider_prefixes_are_byte_deterministic() {
+        let first = serde_json::to_string(&all_tool_definitions()).unwrap();
+        let second = serde_json::to_string(&all_tool_definitions()).unwrap();
+        assert_eq!(first, second);
+
+        let msg = [crate::providers::Message::UserText("test".to_string())];
+        let g1 = serde_json::to_string(&crate::providers::gemini::GeminiProvider::build_request_body(
+            "sys",
+            &msg,
+            &all_tool_definitions(),
+        ))
+        .unwrap();
+        let g2 = serde_json::to_string(&crate::providers::gemini::GeminiProvider::build_request_body(
+            "sys",
+            &msg,
+            &all_tool_definitions(),
+        ))
+        .unwrap();
+        assert_eq!(g1, g2);
+
+        let d1 = serde_json::to_string(&crate::providers::deepseek::DeepSeekProvider::build_request_body(
+            "deepseek-chat",
+            "sys",
+            &msg,
+            &all_tool_definitions(),
+        ))
+        .unwrap();
+        let d2 = serde_json::to_string(&crate::providers::deepseek::DeepSeekProvider::build_request_body(
+            "deepseek-chat",
+            "sys",
+            &msg,
+            &all_tool_definitions(),
+        ))
+        .unwrap();
+        assert_eq!(d1, d2);
     }
 }

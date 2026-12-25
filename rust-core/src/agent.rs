@@ -6,7 +6,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use serde_json::Value;
 
-use crate::bridge::{CancelHandle, DeviceExecutor, StatusCallback};
+use crate::bridge::{CancelHandle, DeviceExecutor, RunMetrics, StatusCallback};
 use crate::local_engine::LocalDecisionEngine;
 use crate::providers::{ArtifactKind, ImageAttachment, LlmProvider, Message, ToolResultMessage};
 use crate::skills::SkillOutcome;
@@ -117,6 +117,7 @@ pub struct AgentRunner {
     current_ui_coords: HashMap<u32, (i32, i32)>,
     last_call_sig: Option<String>,
     repeat_count: usize,
+    metrics: RunMetrics,
 }
 
 impl AgentRunner {
@@ -155,7 +156,12 @@ impl AgentRunner {
             current_ui_coords: HashMap::new(),
             last_call_sig: None,
             repeat_count: 0,
+            metrics: RunMetrics::default(),
         }
+    }
+
+    pub fn metrics(&self) -> RunMetrics {
+        self.metrics
     }
 
     async fn run_blocking<T, F>(&self, f: F) -> Result<T, String>
@@ -263,6 +269,7 @@ impl AgentRunner {
     }
 
     pub async fn run(&mut self, command: &str) -> Result<String, String> {
+        self.metrics = RunMetrics::default();
         let trimmed = command.trim();
         if trimmed.is_empty() {
             let err = "Komut boş olamaz.".to_string();
@@ -283,16 +290,18 @@ impl AgentRunner {
             Err(_) => "bilinmiyor".to_string(),
         };
 
-        // 0-Token Local Decision Engine: run registered skills BEFORE touching the LLM API.
+        // 0-Token Local Decision Engine: run registered skills (including chained clauses) BEFORE LLM.
         let local_engine = Arc::clone(&self.local_engine);
         let cmd_for_local = trimmed.to_string();
         let fg_for_local = foreground.clone();
+        let cancel_for_local = self.cancel.clone();
         let cb_for_local = Arc::clone(&self.callback);
         let local_outcome = match self
             .run_blocking(move |ex| {
-                Ok(local_engine.try_execute(
+                Ok(local_engine.try_execute_with_cancel(
                     &cmd_for_local,
                     &fg_for_local,
+                    &cancel_for_local,
                     ex.as_ref(),
                     cb_for_local.as_ref(),
                 ))
@@ -306,8 +315,16 @@ impl AgentRunner {
             }
         };
 
+        if self.cancel.is_cancelled() {
+            let err = "İşlem kullanıcı tarafından durduruldu.".to_string();
+            self.callback.on_error(&err);
+            return Err(err);
+        }
+
         let local_hint = match local_outcome {
             SkillOutcome::Handled(summary) => {
+                self.metrics.handled_locally = true;
+                self.callback.on_usage(self.metrics);
                 self.callback.on_finished(&summary);
                 return Ok(summary);
             }
@@ -347,6 +364,17 @@ impl AgentRunner {
                     }
                 }
             };
+
+            self.metrics.api_requests += 1;
+            self.metrics.input_tokens = self
+                .metrics
+                .input_tokens
+                .saturating_add(llm_resp.usage.input_tokens);
+            self.metrics.output_tokens = self
+                .metrics
+                .output_tokens
+                .saturating_add(llm_resp.usage.output_tokens);
+            self.callback.on_usage(self.metrics);
 
             if llm_resp.tool_calls.is_empty() {
                 let summary = llm_resp
@@ -673,7 +701,7 @@ impl AgentRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::{LlmResponse, ProviderError, ToolCall};
+    use crate::providers::{LlmResponse, ProviderError, TokenUsage, ToolCall};
     use crate::skills::play_store::PlayStoreSkill;
     use crate::tools::ToolDefinition;
     use async_trait::async_trait;
@@ -688,6 +716,24 @@ mod tests {
         vision: bool,
         responses: Mutex<VecDeque<LlmResponse>>,
         recorded_histories: Arc<Mutex<Vec<Vec<Message>>>>,
+        recorded_prompts: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl MockProvider {
+        fn new(
+            model: &str,
+            vision: bool,
+            responses: VecDeque<LlmResponse>,
+            recorded_histories: Arc<Mutex<Vec<Vec<Message>>>>,
+        ) -> Self {
+            Self {
+                model: model.to_string(),
+                vision,
+                responses: Mutex::new(responses),
+                recorded_histories,
+                recorded_prompts: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
     }
 
     #[async_trait]
@@ -703,10 +749,14 @@ mod tests {
         }
         async fn complete(
             &self,
-            _system_prompt: &str,
+            system_prompt: &str,
             messages: &[Message],
             _tools: &[ToolDefinition],
         ) -> Result<LlmResponse, ProviderError> {
+            self.recorded_prompts
+                .lock()
+                .unwrap()
+                .push(system_prompt.to_string());
             self.recorded_histories.lock().unwrap().push(messages.to_vec());
             self.responses
                 .lock()
@@ -781,10 +831,14 @@ mod tests {
     struct MockStatus {
         finished: Mutex<Option<String>>,
         errors: Mutex<Vec<String>>,
+        usages: Mutex<Vec<RunMetrics>>,
     }
 
     impl StatusCallback for MockStatus {
         fn on_status(&self, _step: u32, _phase: &str, _message: &str) {}
+        fn on_usage(&self, metrics: RunMetrics) {
+            self.usages.lock().unwrap().push(metrics);
+        }
         fn on_finished(&self, summary: &str) {
             *self.finished.lock().unwrap() = Some(summary.to_string());
         }
@@ -803,12 +857,12 @@ mod tests {
     #[tokio::test]
     async fn local_decision_engine_solves_commands_with_zero_llm_calls() {
         let histories = Arc::new(Mutex::new(Vec::new()));
-        let provider = Box::new(MockProvider {
-            model: "deepseek-chat".to_string(),
-            vision: false,
-            responses: Mutex::new(VecDeque::new()), // Empty! Any LLM call would fail!
-            recorded_histories: Arc::clone(&histories),
-        });
+        let provider = Box::new(MockProvider::new(
+            "deepseek-chat",
+            false,
+            VecDeque::new(), // Empty! Any LLM call would fail!
+            Arc::clone(&histories),
+        ));
         let device = Arc::new(MockDevice::default());
         let status = Arc::new(MockStatus::default());
 
@@ -816,6 +870,13 @@ mod tests {
         let res = runner.run("WhatsApp'ı aç").await.unwrap();
         assert!(res.contains("açıldı"));
         assert!(histories.lock().unwrap().is_empty(), "LLM must NOT be called (0 tokens)");
+        assert_eq!(runner.metrics().api_requests, 0);
+        assert!(runner.metrics().handled_locally);
+        assert_eq!(runner.metrics().format_badge(), "0 token · Yerel");
+        assert_eq!(
+            status.usages.lock().unwrap().last().map(RunMetrics::format_badge),
+            Some("0 token · Yerel".to_string())
+        );
         assert_eq!(
             *device.log.lock().unwrap(),
             vec!["get_foreground_app", "open_app:com.whatsapp"]
@@ -825,10 +886,10 @@ mod tests {
     #[tokio::test]
     async fn skill_handoff_passes_hint_into_turn_1_for_llm() {
         let histories = Arc::new(Mutex::new(Vec::new()));
-        let provider = Box::new(MockProvider {
-            model: "gemini-2.5-flash-lite".to_string(),
-            vision: true,
-            responses: Mutex::new(VecDeque::from([LlmResponse {
+        let provider = Box::new(MockProvider::new(
+            "gemini-2.5-flash-lite",
+            true,
+            VecDeque::from([LlmResponse {
                 text: None,
                 reasoning_content: None,
                 tool_calls: vec![ToolCall {
@@ -837,9 +898,10 @@ mod tests {
                     arguments: json!({"summary": "Doğru uygulama yüklendi."}),
                     thought_signature: None,
                 }],
-            }])),
-            recorded_histories: Arc::clone(&histories),
-        });
+                usage: TokenUsage::default(),
+            }]),
+            Arc::clone(&histories),
+        ));
         let device = Arc::new(MockDevice {
             xml: Mutex::new(
                 r#"<hierarchy>
@@ -876,10 +938,10 @@ mod tests {
     #[tokio::test]
     async fn zero_waste_turn_1_opens_app_without_xml_or_screenshot() {
         let histories = Arc::new(Mutex::new(Vec::new()));
-        let provider = Box::new(MockProvider {
-            model: "deepseek-chat".to_string(),
-            vision: false,
-            responses: Mutex::new(VecDeque::from([
+        let provider = Box::new(MockProvider::new(
+            "deepseek-chat",
+            false,
+            VecDeque::from([
                 LlmResponse {
                     text: None,
                     reasoning_content: None,
@@ -889,6 +951,10 @@ mod tests {
                         arguments: json!({"package_or_name": "com.android.settings"}),
                         thought_signature: None,
                     }],
+                    usage: TokenUsage {
+                        input_tokens: 700,
+                        output_tokens: 80,
+                    },
                 },
                 LlmResponse {
                     text: None,
@@ -899,10 +965,15 @@ mod tests {
                         arguments: json!({"summary": "Pil kullanımı kontrol edildi."}),
                         thought_signature: None,
                     }],
+                    usage: TokenUsage {
+                        input_tokens: 500,
+                        output_tokens: 60,
+                    },
                 },
-            ])),
-            recorded_histories: Arc::clone(&histories),
-        });
+            ]),
+            Arc::clone(&histories),
+        ));
+        let prompts = Arc::clone(&provider.recorded_prompts);
         let device = Arc::new(MockDevice::default());
         let status = Arc::new(MockStatus::default());
 
@@ -910,6 +981,21 @@ mod tests {
         let mut runner = AgentRunner::new(provider, device.clone(), status.clone(), CancelHandle::new(), 10);
         let res = runner.run("Ayarları açıp pil kullanımını kontrol et").await.unwrap();
         assert_eq!(res, "Pil kullanımı kontrol edildi.");
+        assert_eq!(runner.metrics().api_requests, 2);
+        assert_eq!(runner.metrics().input_tokens, 1200);
+        assert_eq!(runner.metrics().output_tokens, 140);
+        assert!(!runner.metrics().handled_locally);
+        assert_eq!(runner.metrics().format_badge(), "2 istek · 1.2K in / 140 out");
+        assert_eq!(
+            status.usages.lock().unwrap().last().map(RunMetrics::format_badge),
+            Some("2 istek · 1.2K in / 140 out".to_string())
+        );
+
+        let recorded_prompts = prompts.lock().unwrap();
+        assert_eq!(recorded_prompts.len(), 2);
+        assert_eq!(recorded_prompts[0], SYSTEM_PROMPT);
+        assert_eq!(recorded_prompts[1], SYSTEM_PROMPT);
+
         assert_eq!(
             *device.log.lock().unwrap(),
             vec!["get_foreground_app", "open_app:com.android.settings"]
@@ -930,10 +1016,10 @@ mod tests {
     #[tokio::test]
     async fn ui_tree_tap_id_and_context_pruning_for_trees_screenshots_and_old_tools() {
         let histories = Arc::new(Mutex::new(Vec::new()));
-        let provider = Box::new(MockProvider {
-            model: "gemini-2.5-flash-lite".to_string(),
-            vision: true,
-            responses: Mutex::new(VecDeque::from([
+        let provider = Box::new(MockProvider::new(
+            "gemini-2.5-flash-lite",
+            true,
+            VecDeque::from([
                 LlmResponse {
                     text: None,
                     reasoning_content: None,
@@ -943,6 +1029,7 @@ mod tests {
                         arguments: json!({"command": "pm list packages"}),
                         thought_signature: None,
                     }],
+                    usage: TokenUsage::default(),
                 },
                 LlmResponse {
                     text: None,
@@ -953,6 +1040,7 @@ mod tests {
                         arguments: json!({}),
                         thought_signature: None,
                     }],
+                    usage: TokenUsage::default(),
                 },
                 LlmResponse {
                     text: None,
@@ -963,6 +1051,7 @@ mod tests {
                         arguments: json!({"id": 1}),
                         thought_signature: None,
                     }],
+                    usage: TokenUsage::default(),
                 },
                 LlmResponse {
                     text: None,
@@ -973,6 +1062,7 @@ mod tests {
                         arguments: json!({}),
                         thought_signature: None,
                     }],
+                    usage: TokenUsage::default(),
                 },
                 LlmResponse {
                     text: None,
@@ -983,6 +1073,7 @@ mod tests {
                         arguments: json!({}),
                         thought_signature: None,
                     }],
+                    usage: TokenUsage::default(),
                 },
                 LlmResponse {
                     text: None,
@@ -993,10 +1084,11 @@ mod tests {
                         arguments: json!({"summary": "Tamam"}),
                         thought_signature: None,
                     }],
+                    usage: TokenUsage::default(),
                 },
-            ])),
-            recorded_histories: Arc::clone(&histories),
-        });
+            ]),
+            Arc::clone(&histories),
+        ));
 
         let device = Arc::new(MockDevice {
             xml: Mutex::new(
@@ -1054,10 +1146,10 @@ mod tests {
     #[tokio::test]
     async fn text_only_model_rejects_screenshot_without_calling_device() {
         let histories = Arc::new(Mutex::new(Vec::new()));
-        let provider = Box::new(MockProvider {
-            model: "deepseek-chat".to_string(),
-            vision: false,
-            responses: Mutex::new(VecDeque::from([
+        let provider = Box::new(MockProvider::new(
+            "deepseek-chat",
+            false,
+            VecDeque::from([
                 LlmResponse {
                     text: None,
                     reasoning_content: None,
@@ -1067,6 +1159,7 @@ mod tests {
                         arguments: json!({}),
                         thought_signature: None,
                     }],
+                    usage: TokenUsage::default(),
                 },
                 LlmResponse {
                     text: None,
@@ -1077,10 +1170,11 @@ mod tests {
                         arguments: json!({"summary": "Bitti"}),
                         thought_signature: None,
                     }],
+                    usage: TokenUsage::default(),
                 },
-            ])),
-            recorded_histories: Arc::clone(&histories),
-        });
+            ]),
+            Arc::clone(&histories),
+        ));
         let device = Arc::new(MockDevice::default());
         let mut runner = AgentRunner::new(provider, device.clone(), Arc::new(MockStatus::default()), CancelHandle::new(), 5);
         assert_eq!(runner.run("Haritadaki simgeyi incele").await.unwrap(), "Bitti");
@@ -1099,10 +1193,10 @@ mod tests {
     #[tokio::test]
     async fn batch_actions_executes_in_order_and_stops_on_error() {
         let histories = Arc::new(Mutex::new(Vec::new()));
-        let provider = Box::new(MockProvider {
-            model: "deepseek-chat".to_string(),
-            vision: false,
-            responses: Mutex::new(VecDeque::from([
+        let provider = Box::new(MockProvider::new(
+            "deepseek-chat",
+            false,
+            VecDeque::from([
                 LlmResponse {
                     text: None,
                     reasoning_content: None,
@@ -1119,6 +1213,7 @@ mod tests {
                         }),
                         thought_signature: None,
                     }],
+                    usage: TokenUsage::default(),
                 },
                 LlmResponse {
                     text: None,
@@ -1129,10 +1224,11 @@ mod tests {
                         arguments: json!({"summary": "Kısmen çalıştı"}),
                         thought_signature: None,
                     }],
+                    usage: TokenUsage::default(),
                 },
-            ])),
-            recorded_histories: Arc::clone(&histories),
-        });
+            ]),
+            Arc::clone(&histories),
+        ));
         let device = Arc::new(MockDevice {
             fail_tap_at: Mutex::new(Some(999)),
             ..Default::default()
@@ -1164,14 +1260,15 @@ mod tests {
                     arguments: json!({"key": "BACK"}),
                     thought_signature: None,
                 }],
+                usage: TokenUsage::default(),
             });
         }
-        let provider = Box::new(MockProvider {
-            model: "deepseek-chat".to_string(),
-            vision: false,
-            responses: Mutex::new(resps),
-            recorded_histories: Arc::new(Mutex::new(Vec::new())),
-        });
+        let provider = Box::new(MockProvider::new(
+            "deepseek-chat",
+            false,
+            resps,
+            Arc::new(Mutex::new(Vec::new())),
+        ));
         let mut runner = AgentRunner::new(provider, Arc::new(MockDevice::default()), Arc::new(MockStatus::default()), CancelHandle::new(), 10);
         let err = runner.run("Takıl").await.unwrap_err();
         assert!(err.contains("Döngü koruması"));
@@ -1180,10 +1277,10 @@ mod tests {
     #[tokio::test]
     async fn max_steps_and_ask_user_and_cancel_during_wait() {
         let histories = Arc::new(Mutex::new(Vec::new()));
-        let provider = Box::new(MockProvider {
-            model: "gemini-2.5-flash-lite".to_string(),
-            vision: true,
-            responses: Mutex::new(VecDeque::from([
+        let provider = Box::new(MockProvider::new(
+            "gemini-2.5-flash-lite",
+            true,
+            VecDeque::from([
                 LlmResponse {
                     text: None,
                     reasoning_content: None,
@@ -1193,6 +1290,7 @@ mod tests {
                         arguments: json!({"question": "Mesaj gönderilsin mi?"}),
                         thought_signature: None,
                     }],
+                    usage: TokenUsage::default(),
                 },
                 LlmResponse {
                     text: None,
@@ -1203,10 +1301,11 @@ mod tests {
                         arguments: json!({"summary": "Onaylandı"}),
                         thought_signature: None,
                     }],
+                    usage: TokenUsage::default(),
                 },
-            ])),
-            recorded_histories: Arc::clone(&histories),
-        });
+            ]),
+            Arc::clone(&histories),
+        ));
         let device = Arc::new(MockDevice {
             ask_reply: Mutex::new("Evet".to_string()),
             ..Default::default()
@@ -1220,10 +1319,10 @@ mod tests {
 
         let cancel = CancelHandle::new();
         let cancel_trigger = cancel.clone();
-        let wait_provider = Box::new(MockProvider {
-            model: "deepseek-chat".to_string(),
-            vision: false,
-            responses: Mutex::new(VecDeque::from([LlmResponse {
+        let wait_provider = Box::new(MockProvider::new(
+            "deepseek-chat",
+            false,
+            VecDeque::from([LlmResponse {
                 text: None,
                 reasoning_content: None,
                 tool_calls: vec![ToolCall {
@@ -1232,9 +1331,10 @@ mod tests {
                     arguments: json!({"ms": 5000}),
                     thought_signature: None,
                 }],
-            }])),
-            recorded_histories: Arc::new(Mutex::new(Vec::new())),
-        });
+                usage: TokenUsage::default(),
+            }]),
+            Arc::new(Mutex::new(Vec::new())),
+        ));
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(80)).await;
             cancel_trigger.cancel();
