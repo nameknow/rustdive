@@ -92,15 +92,16 @@ jobs:
         run: |
           set -euo pipefail
           FILE="android-app/app/src/main/java/com/rustdive/app/OverlayService.kt"
-          if grep -nE '^\s*[^/].*FLAG_LAYOUT_IN_SCREEN' "$FILE"; then
+          if grep -n 'FLAG_LAYOUT_IN_SCREEN' "$FILE" | grep -vE '^[0-9]+:[[:space:]]*(//|\*)'; then
             echo "FAIL: FLAG_LAYOUT_IN_SCREEN found in active code"
             exit 1
           fi
-          if grep -nE 'FLAG_NOT_TOUCH_MODAL.*inv\(\)|inv\(\).*FLAG_NOT_TOUCH_MODAL' "$FILE"; then
+          if grep -nE 'FLAG_NOT_TOUCH_MODAL.*inv\(\)|inv\(\).*FLAG_NOT_TOUCH_MODAL' "$FILE" | grep -vE '^[0-9]+:[[:space:]]*(//|\*)'; then
             echo "FAIL: FLAG_NOT_TOUCH_MODAL is being cleared"
             exit 1
           fi
           grep -q 'FLAG_NOT_TOUCH_MODAL' "$FILE"
+
 
       - name: Set up Gradle caching
         uses: gradle/actions/setup-gradle@v4
