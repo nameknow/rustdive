@@ -120,6 +120,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
@@ -453,7 +454,7 @@ class OverlayService : Service() {
 
     private fun submitCommand() {
         val command = uiState.value.inputText.trim()
-        if (command.isEmpty() || uiState.value.isRunningAgent) return
+        if (command.isEmpty() || uiState.value.isRunningAgent || ConversationStore.activeRunState.value.isRunning) return
 
         val config = configStore.load()
         if (config.activeApiKey().isBlank() || config.activeModelId().isBlank()) {
@@ -475,6 +476,23 @@ class OverlayService : Service() {
         // Immediately restore FLAG_NOT_FOCUSABLE so taps/pastes hit underlying apps.
         setFocusable(false)
 
+        ConversationStore.appendUser(command, source = "overlay")
+        val recordedAssistant = AtomicBoolean(false)
+        val latestBadge = AtomicReference("")
+        val latestLocal = AtomicBoolean(false)
+        val recordOnce = { text: String, isError: Boolean, badge: String, local: Boolean ->
+            if (recordedAssistant.compareAndSet(false, true)) {
+                ConversationStore.appendAssistant(
+                    text = text,
+                    isError = isError,
+                    usageBadge = badge.ifBlank { latestBadge.get() },
+                    handledLocally = local || latestLocal.get(),
+                    source = "overlay"
+                )
+            }
+            ConversationStore.updateActiveRun(ActiveRunState())
+        }
+
         uiState.update {
             it.copy(
                 inputText = "",
@@ -489,6 +507,9 @@ class OverlayService : Service() {
                 askQuestion = null
             )
         }
+        ConversationStore.updateActiveRun(
+            ActiveRunState(isRunning = true, step = 0, statusText = "Başlatılıyor...", source = "overlay")
+        )
 
         val callback = object : RustBridge.AgentStatusCallback {
             override fun onStatus(step: Int, phase: String, message: String) {
@@ -498,6 +519,16 @@ class OverlayService : Service() {
                         statusText = message
                     )
                 }
+                ConversationStore.updateActiveRun(
+                    ActiveRunState(
+                        isRunning = true,
+                        step = step,
+                        statusText = message,
+                        usageBadge = latestBadge.get(),
+                        handledLocally = latestLocal.get(),
+                        source = "overlay"
+                    )
+                )
             }
 
             override fun onUsage(
@@ -507,10 +538,18 @@ class OverlayService : Service() {
                 handledLocally: Boolean,
                 badge: String
             ) {
+                latestBadge.set(badge)
+                latestLocal.set(handledLocally)
                 uiState.update {
                     it.copy(
                         usageBadge = badge,
                         handledLocally = handledLocally
+                    )
+                }
+                val cur = ConversationStore.activeRunState.value
+                if (cur.isRunning && cur.source == "overlay") {
+                    ConversationStore.updateActiveRun(
+                        cur.copy(usageBadge = badge, handledLocally = handledLocally)
                     )
                 }
             }
@@ -566,6 +605,7 @@ class OverlayService : Service() {
                             handledLocally = local || it.handledLocally
                         )
                     }
+                    recordOnce(summary, false, badge, local)
                 } else {
                     val err = json.optString("error", "İşlem başarısız.")
                     uiState.update {
@@ -579,18 +619,24 @@ class OverlayService : Service() {
                             handledLocally = local
                         )
                     }
+                    recordOnce(err, true, badge, local)
                 }
             } catch (t: Throwable) {
+                val msg = t.message ?: "Beklenmeyen hata"
                 uiState.update {
                     it.copy(
                         isRunningAgent = false,
                         statusText = "",
                         askQuestion = null,
-                        responseText = t.message ?: "Beklenmeyen hata",
+                        responseText = msg,
                         responseIsError = true
                     )
                 }
+                recordOnce(msg, true, "", false)
             } finally {
+                if (ConversationStore.activeRunState.value.source == "overlay") {
+                    ConversationStore.updateActiveRun(ActiveRunState())
+                }
                 setFocusable(false)
             }
         }
@@ -627,6 +673,8 @@ class OverlayService : Service() {
     }
 
     private fun emergencyStop() {
+        val wasRunning = uiState.value.isRunningAgent ||
+            ConversationStore.activeRunState.value.source == "overlay"
         try {
             RustBridge.nativeCancelAgent()
         } catch (_: Throwable) {
@@ -639,6 +687,9 @@ class OverlayService : Service() {
         }
         agentJob?.cancel()
         agentJob = null
+        if (wasRunning && ConversationStore.activeRunState.value.source == "overlay") {
+            ConversationStore.updateActiveRun(ActiveRunState())
+        }
         if (uiState.value.isListening) {
             speechHelper.stop()
         }
