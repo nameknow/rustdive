@@ -54,6 +54,54 @@ jobs:
         working-directory: rust-core
         run: cargo ndk -t arm64-v8a --platform 30 -o ../android-app/app/src/main/jniLibs build --release
 
+      - name: Cache Stockfish 19 ARM64 Android binary
+        id: cache-stockfish
+        uses: actions/cache@v4
+        with:
+          path: android-app/app/src/main/jniLibs/arm64-v8a/libstockfish.so
+          key: stockfish-sf_19-android-arm64-ebb24051aa4a
+
+      - name: Fetch & verify official Stockfish 19 ARM64 binary
+        if: steps.cache-stockfish.outputs.cache-hit != 'true'
+        env:
+          SF_URL: https://github.com/official-stockfish/Stockfish/releases/download/sf_19/stockfish-android-arm64-universal.tar.gz
+          SF_SHA256: ebb24051aa4a222b4daaf049b882ecf1163d370c128fe02316602643f4d5e426
+          DEST_DIR: android-app/app/src/main/jniLibs/arm64-v8a
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          curl -fL --retry 3 --retry-delay 5 --retry-all-errors \
+            -o "$TMP_DIR/stockfish.tar.gz" "$SF_URL"
+          echo "$SF_SHA256  $TMP_DIR/stockfish.tar.gz" | sha256sum -c -
+          tar -xzf "$TMP_DIR/stockfish.tar.gz" -C "$TMP_DIR"
+          SF_BIN="$(find "$TMP_DIR" -type f -name 'stockfish*' ! -name '*.tar.gz' -print -quit)"
+          test -n "$SF_BIN"
+          mkdir -p "$DEST_DIR"
+          cp "$SF_BIN" "$DEST_DIR/libstockfish.so"
+          chmod 0755 "$DEST_DIR/libstockfish.so"
+
+      - name: Verify libstockfish.so is ELF aarch64
+        run: |
+          set -euo pipefail
+          SO="android-app/app/src/main/jniLibs/arm64-v8a/libstockfish.so"
+          test -s "$SO"
+          file "$SO" | grep -Eq 'ELF 64-bit.*ARM aarch64'
+
+      - name: OverlayService flag regression gate
+        run: |
+          set -euo pipefail
+          FILE="android-app/app/src/main/java/com/rustdive/app/OverlayService.kt"
+          if grep -nE '^\s*[^/].*FLAG_LAYOUT_IN_SCREEN' "$FILE"; then
+            echo "FAIL: FLAG_LAYOUT_IN_SCREEN found in active code"
+            exit 1
+          fi
+          if grep -nE 'FLAG_NOT_TOUCH_MODAL.*inv\(\)|inv\(\).*FLAG_NOT_TOUCH_MODAL' "$FILE"; then
+            echo "FAIL: FLAG_NOT_TOUCH_MODAL is being cleared"
+            exit 1
+          fi
+          grep -q 'FLAG_NOT_TOUCH_MODAL' "$FILE"
+
       - name: Set up Gradle caching
         uses: gradle/actions/setup-gradle@v4
 
@@ -61,11 +109,14 @@ jobs:
         working-directory: android-app
         run: |
           chmod +x gradlew
-          ./gradlew testDebugUnitTest assembleDebug
+          ./gradlew --no-daemon testDebugUnitTest assembleDebug
 
-      - name: Verify librustdive_core.so is packaged in APK
+      - name: Verify APK bundles librustdive_core.so and libstockfish.so
         run: |
-          unzip -l android-app/app/build/outputs/apk/debug/app-debug.apk | grep "lib/arm64-v8a/librustdive_core.so"
+          set -euo pipefail
+          APK="android-app/app/build/outputs/apk/debug/app-debug.apk"
+          unzip -l "$APK" | grep -q "lib/arm64-v8a/librustdive_core.so"
+          unzip -l "$APK" | grep -q "lib/arm64-v8a/libstockfish.so"
 
       - name: Upload debug APK artifact
         uses: actions/upload-artifact@v4
