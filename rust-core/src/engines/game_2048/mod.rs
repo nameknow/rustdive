@@ -218,14 +218,17 @@ fn expectimax(board: &[u32; 16], depth: u8, is_player: bool) -> f64 {
     }
 }
 
-/// Computes the optimal 2048 swipe direction using depth-3 Expectimax.
+/// Computes the optimal 2048 swipe direction using Expectimax with immediate-state tie-breaking
+/// (prevents horizon-effect bouncing away from the top-left anchor corner on sparse boards).
 pub fn best_move_2048(board: &[u32; 16]) -> Option<Dir2048> {
     let mut best_dir = None;
     let mut best_val = f64::NEG_INFINITY;
 
     for dir in [Dir2048::Up, Dir2048::Left, Dir2048::Right, Dir2048::Down] {
         if let Some((next, gain)) = apply_move_2048(board, dir) {
-            let val = expectimax(&next, 2, false) + (gain as f64) * 16.0;
+            let immediate = eval_board(&next);
+            let future = expectimax(&next, 2, false);
+            let val = immediate * 0.35 + future * 0.65 + (gain as f64) * 16.0;
             if val > best_val {
                 best_val = val;
                 best_dir = Some(dir);
